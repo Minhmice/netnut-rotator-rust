@@ -1,0 +1,39 @@
+name: Desktop bundles
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bundle: nsis
+            artifact: windows-nsis
+          - os: macos-15
+            bundle: dmg
+            artifact: macos-arm64-dmg
+          - os: macos-15-intel
+            bundle: dmg
+            artifact: macos-x64-dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install tauri-cli --version '^2' --locked
+      - run: cargo test --locked --features desktop --tests
+      - run: cargo build --locked --release --features desktop
+      - run: cargo tauri bundle --no-binary-patching --bundles ${{ matrix.bundle }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/dmg/*.dmg
+          if-no-files-found: error

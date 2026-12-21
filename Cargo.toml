@@ -1,0 +1,46 @@
+[package]
+name = "netnut-rotator-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+default-run = "netnut-rotator-rust"
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "netnut-rotator-rust"
+path = "src/main.rs"
+
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tao", "dep:tray-icon", "dep:rfd", "dep:image", "dep:auto-launch"]
+
+[dependencies]
+dotenvy = "0.15"
+auto-launch = { version = "0.6", optional = true }
+tao = { version = "0.38", default-features = false, features = ["rwh_06"], optional = true }
+tray-icon = { version = "0.27", default-features = false, optional = true }
+rfd = { version = "0.18", default-features = false, optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+fs2 = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync"] }
+thiserror = "2"
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+opt-level = "s"
+strip = "symbols"
