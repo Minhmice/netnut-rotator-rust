@@ -4,6 +4,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UsageSample {
     pub tokens: Option<u64>,
+    pub codex_requests: Option<u64>,
     pub rpm: Option<u64>,
     pub pending: Option<HashMap<String, u64>>,
 }
@@ -35,6 +36,7 @@ pub fn parse_usage(value: &Value) -> UsageSample {
         });
     UsageSample {
         tokens,
+        codex_requests: value["byProvider"]["codex"]["requests"].as_u64(),
         rpm,
         pending,
     }

@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         decision => decision,
     };
     let (activations, deactivations) = match decision {
-        Decision::Keep => (vec![], vec![]),
+        Decision::Keep | Decision::Hold("No eligible Codex standby") => (vec![], vec![]),
         Decision::Fill(new) => (vec![new], vec![]),
         Decision::Replace { old, new } => (vec![new], vec![old]),
         decision => return Err(format!("Unexpected parity decision: {decision:?}").into()),

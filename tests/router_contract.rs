@@ -22,10 +22,12 @@ use std::{
 fn usage_distinguishes_zero_from_unavailable() {
     let sample = parse_usage(&json!({
         "totalPromptTokens": 20, "totalCompletionTokens": 2, "totalCachedTokens": 9,
+        "byProvider": {"codex":{"requests":128},"unrelated":{"requests":900}},
         "last10Minutes": [{}, {}, {}, {}, {}, {}, {}, {"requests": 4}, {"requests": 0}, {"requests": 999}],
         "pending": {"byAccount": {"a": {"codex/a": 1, "codex/b": 2}}}
     }));
     assert_eq!(sample.tokens, Some(22));
+    assert_eq!(sample.codex_requests, Some(128));
     assert_eq!(sample.rpm, Some(0));
     assert_eq!(
         sample.pending,
@@ -36,6 +38,7 @@ fn usage_distinguishes_zero_from_unavailable() {
         "last10Minutes": [{"requests": 1}, {"requests": 99}], "pending": {"byAccount": {"a": {"model": -1}}}
     }));
     assert_eq!(bad.tokens, None);
+    assert_eq!(bad.codex_requests, None);
     assert_eq!(bad.rpm, None);
     assert_eq!(bad.pending, None);
     assert_eq!(

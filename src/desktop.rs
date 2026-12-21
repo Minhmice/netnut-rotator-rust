@@ -1,6 +1,14 @@
-use netnut_rotator_rust::runtime::{Command, Runtime, Status};
+use netnut_rotator_rust::{
+    rotation::Quota,
+    runtime::{Command, Runtime, Status},
+};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
-use std::{env, error::Error, sync::Arc};
+use std::{
+    env,
+    error::Error,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tao::{
     event::{Event, StartCause},
     event_loop::{ControlFlow, EventLoopBuilder},
@@ -8,7 +16,7 @@ use tao::{
 };
 use tray_icon::{
     TrayIconBuilder,
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
+    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
 };
 const TITLE: &str = "Netnut Rotator";
 enum Update {
@@ -30,13 +38,92 @@ fn summary(s: &Status) -> String {
         "—".into()
     };
     format!(
-        "{active}/{} · {} tokens · {} RPM{}",
-        s.config.target,
+        "{active}/{} Codex   ·   {} tokens   ·   {} RPM{}",
+        s.desired,
         metric(s.tokens),
-        s.rpm.map_or("—".into(), |n| n.to_string()),
+        s.codex_rpm.map_or("—".into(), |n| n.to_string()),
         if s.stale { " (stale)" } else { "" }
     )
 }
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn duration(seconds: u64) -> String {
+    match seconds {
+        0..=59 => format!("{seconds} s"),
+        _ if seconds % 3600 == 0 => format!("{} h", seconds / 3600),
+        _ => format!("{} min", seconds.div_ceil(60)),
+    }
+}
+
+fn quota_label(index: usize, quota: Quota, now: u64) -> String {
+    let Quota::Known { percent, reset_at } = quota else {
+        return format!("Account {index} · Quota unavailable");
+    };
+    if !(0.0..=100.0).contains(&percent) {
+        return format!("Account {index} · Quota unavailable");
+    }
+    let filled = (percent / 10.0).floor() as usize;
+    let bar = "█".repeat(filled) + &"░".repeat(10 - filled);
+    let reset = match reset_at.and_then(|at| u64::try_from(at).ok()) {
+        Some(at) if at > now => format!("Resets in {}", duration(at - now)),
+        Some(_) => "Reset time passed".into(),
+        None => "Reset time unavailable".into(),
+    };
+    format!("Account {index} · {bar} {percent:.1}% left · {reset}")
+}
+
+fn is_reduction(s: &Status, target: u8) -> bool {
+    s.observed && s.active.len() > usize::from(target)
+}
+
+struct Presets {
+    menu: Submenu,
+    items: Vec<(u64, CheckMenuItem)>,
+}
+
+impl Presets {
+    fn new(
+        title: &str,
+        key: &str,
+        values: impl IntoIterator<Item = u64>,
+        label: impl Fn(u64) -> String,
+    ) -> Result<Self, Box<dyn Error>> {
+        let menu = Submenu::new(title, true);
+        let mut items = Vec::new();
+        for value in values {
+            let item =
+                CheckMenuItem::with_id(format!("{key}:{value}"), label(value), true, false, None);
+            menu.append(&item)?;
+            items.push((value, item));
+        }
+        Ok(Self { menu, items })
+    }
+
+    fn update(&self, title: String, selected: Option<u64>, allowed: impl Fn(u64) -> bool) {
+        self.menu.set_text(title);
+        for (value, item) in &self.items {
+            item.set_checked(selected == Some(*value));
+            item.set_enabled(allowed(*value));
+        }
+    }
+}
+
+fn quota_rows(s: &Status, now: u64) -> impl Iterator<Item = String> + '_ {
+    s.active.iter().enumerate().map(move |(i, id)| {
+        let quota = s
+            .quotas
+            .iter()
+            .find(|(account, _)| account == id)
+            .map_or(Quota::Unknown, |(_, quota)| *quota);
+        quota_label(i + 1, quota, now)
+    })
+}
+
 fn message(text: &str) -> MessageDialog {
     MessageDialog::new().set_title(TITLE).set_description(text)
 }
@@ -60,41 +147,69 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
     let rgba = image::load_from_memory(icon)?.into_rgba8();
     let (w, h) = rgba.dimensions();
     let icon = tray_icon::Icon::from_rgba(rgba.into_raw(), w, h)?;
-    let stats = MenuItem::new("Netnut Rotator · Starting", false, None);
-    let reason = MenuItem::new("Reading environment", false, None);
-    let strategy = MenuItem::new("9Router · strategy unknown", false, None);
-    let rotation = MenuItem::with_id("rotation", "Rotation", false, None);
-    let target = Submenu::new("Target slots", true);
-    for id in ["2", "3"] {
-        target.append(&MenuItem::with_id(id, format!("{id} slots"), true, None))?;
-    }
-    let interval = Submenu::new("Interval", true);
-    for seconds in [15, 30, 60, 120, 300, 600, 900, 1800, 3600] {
-        interval.append(&MenuItem::with_id(
-            seconds.to_string(),
-            format!("{seconds} s"),
-            true,
-            None,
-        ))?;
-    }
-    let login = MenuItem::with_id("login", "Open at sign-in", true, None);
+    let stats = MenuItem::with_id("status", "Netnut Rotator · Starting…", true, None);
+    let refresh = MenuItem::with_id("refresh", "Refresh quota", true, None);
+    let quotas = Submenu::new("Active account quotas", true);
+    let quota_details = MenuItem::with_id("quota-details", "Quota not checked yet", true, None);
+    quotas.append(&quota_details)?;
+    let mut account_rows: Vec<MenuItem> = Vec::new();
+    let rotation = CheckMenuItem::with_id("rotation", "Rotation", true, false, None);
+    let auto = CheckMenuItem::with_id("auto", "Auto Scaling", true, false, None);
+    let target = Presets::new("Manual slots", "target", 2..=8, |n| format!("{n} accounts"))?;
+    let minimum = Presets::new("Minimum slots", "minimum", 2..=8, |n| {
+        format!("{n} accounts")
+    })?;
+    let maximum = Presets::new("Maximum slots", "maximum", 2..=8, |n| {
+        format!("{n} accounts")
+    })?;
+    let rpm = Presets::new(
+        "Target RPM/account",
+        "rpm",
+        [5, 10, 15, 20, 30, 40, 60],
+        |n| format!("{n} RPM"),
+    )?;
+    let interval = Presets::new(
+        "Active interval",
+        "interval",
+        [15, 30, 60, 120, 180, 300, 600, 900, 1800, 3600],
+        duration,
+    )?;
+    let standby = Presets::new(
+        "Standby interval",
+        "standby",
+        [300, 600, 900, 1800, 3600],
+        duration,
+    )?;
+    let scaling = Submenu::with_items(
+        "Scaling",
+        true,
+        &[
+            &auto,
+            &target.menu,
+            &PredefinedMenuItem::separator(),
+            &minimum.menu,
+            &maximum.menu,
+            &rpm.menu,
+        ],
+    )?;
+    let cadence = Submenu::with_items("Quota polling", true, &[&interval.menu, &standby.menu])?;
+    let login = CheckMenuItem::with_id(
+        "login",
+        "Open at sign-in",
+        true,
+        startup.is_enabled().unwrap_or(false),
+        None,
+    );
     let menu = Menu::with_items(&[
         &stats,
-        &reason,
-        &strategy,
+        &quotas,
+        &refresh,
         &PredefinedMenuItem::separator(),
         &rotation,
-        &target,
-        &interval,
-        &login,
+        &scaling,
+        &cadence,
         &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("reload", "Reload environment", true, None),
-        &MenuItem::with_id(
-            "link",
-            "Link .env…",
-            env::var_os("NETNUT_ENV_FILE").is_none(),
-            None,
-        ),
+        &login,
         &MenuItem::with_id("quit", "Quit", true, None),
     ])?;
     let builder = TrayIconBuilder::new()
@@ -117,35 +232,152 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let worker=std::thread::Builder::new().name("netnut-engine".into()).spawn(move||executor.block_on(async move{tokio::select!{_=shutdown=>(),_=runtime.run(rx,|s|{let _=proxy.send_event(Update::State(s.clone()));})=>()}}))?;
+    let worker = std::thread::Builder::new().name("netnut-engine".into()).spawn(move || {
+        executor.block_on(async move {
+            tokio::select! {
+                _ = shutdown => (),
+                _ = runtime.run(rx, |s| { let _ = proxy.send_event(Update::State(s.clone())); }) => (),
+            }
+        })
+    })?;
     let mut current = Status::default();
     let mut failure = None;
-    events.run_return(|event,_,flow|{
-        *flow=ControlFlow::Wait;
+    events.run_return(|event, _, flow| {
+        *flow = ControlFlow::Wait;
         match event {
-            Event::NewEvents(StartCause::Init)=>if let Some(builder)=builder.take(){match builder.build(){Ok(icon)=>tray=Some(icon),Err(e)=>{failure=Some(e);*flow=ControlFlow::Exit;}}},
-            Event::UserEvent(Update::State(s))=>{
-                let label=summary(&s);stats.set_text(&label);reason.set_text(s.reason);
-                strategy.set_text(match s.strategy.as_deref(){Some("fill-first")=>"Fill-first · extra slots may stay idle",Some("round-robin")=>"9Router · round-robin",_=>"9Router · strategy unknown"});
-                if let Some(tray)=&tray{let _=tray.set_tooltip(Some(format!("{TITLE} · {label}")));#[cfg(target_os="macos")]tray.set_title(Some(&label));}
-                rotation.set_enabled(s.connected);rotation.set_text(if s.connected && s.config.enabled{"Rotation: On"}else{"Rotation: Off"});
-                target.set_text(format!("Target slots: {}",s.config.target));interval.set_text(format!("Interval: {} s",s.config.interval));
-                login.set_text(if startup.is_enabled().unwrap_or(false){"Open at sign-in: On"}else{"Open at sign-in: Off"});current=s;
+            Event::NewEvents(StartCause::Init) => {
+                if let Some(builder) = builder.take() {
+                    match builder.build() {
+                        Ok(icon) => tray = Some(icon),
+                        Err(error) => { failure = Some(error); *flow = ControlFlow::Exit; }
+                    }
+                }
             }
-            Event::UserEvent(Update::Action(event))=>{
-                let action=match event.id.0.as_str(){
-                    "quit"=>{*flow=ControlFlow::Exit;return},
-                    "link"=>{let Some(path)=rfd::FileDialog::new().set_title("Choose 9Router .env").pick_file() else{return};Command::Link(path)},
-                    "reload"=>Command::Reload,
-                    "rotation"=>Command::Rotation(!current.config.enabled),
-                    "login"=>{let Ok(on)=startup.is_enabled() else{message("Cannot read login setting").show();return};
-                        let result=if on{startup.disable()}else{startup.enable()};if result.is_err()||startup.is_enabled().ok()!=Some(!on){message("Cannot update login setting").show();return}Command::Startup(!on)},
-                    "2"=>{if current.active.len()==3 && message("Reduce to two Codex accounts? Pending requests will be checked, but new requests can arrive during the change.").set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return}Command::Target(2,current.active.clone())},
-                    "3"=>Command::Target(3,vec![]),
-                    id=>{let Ok(seconds)=id.parse() else{return};Command::Interval(seconds)},
-                };let _=tx.send(action);
+            Event::UserEvent(Update::State(s)) => {
+                let label = summary(&s);
+                stats.set_text(&label);
+                if let Some(tray) = &tray {
+                    let _ = tray.set_tooltip(Some(format!("{TITLE} · {label}")));
+                    #[cfg(target_os = "macos")]
+                    tray.set_title(Some(&label));
+                }
+                let now = unix_now();
+                quotas.set_text(if s.observed {format!("Session quota   ·   {} active",s.active.len())}else{"Session quota   ·   unavailable".into()});
+                quota_details.set_text(s.updated_at.map_or_else(
+                    || "Quota not checked yet".into(),
+                    |t| format!("Last quota check · {} ago", duration(now.saturating_sub(t))),
+                ));
+                while account_rows.len() > s.active.len() {
+                    if quotas.remove(account_rows.last().unwrap()).is_err() { break; }
+                    account_rows.pop();
+                }
+                for (i, label) in quota_rows(&s, now).enumerate() {
+                    if let Some(row) = account_rows.get(i) {
+                        row.set_text(label);
+                    } else {
+                        let row = MenuItem::with_id(format!("account:{i}"), label, true, None);
+                        if quotas.append(&row).is_err() { break; }
+                        account_rows.push(row);
+                    }
+                }
+                let cfg = &s.config;
+                rotation.set_checked(cfg.enabled);
+                rotation.set_enabled(s.connected || cfg.enabled);
+                auto.set_checked(cfg.auto);
+                scaling.set_text(if cfg.auto { format!("Auto scaling   ·   {}–{} slots",cfg.min_slots,cfg.max_slots) } else { format!("Manual   ·   {} slots",cfg.target) });
+                cadence.set_text(format!("Quota checks   ·   {} / {}",duration(cfg.interval),duration(cfg.standby_interval)));
+                target.update("Manual slots".into(), (!cfg.auto).then_some(cfg.target.into()), |_| true);
+                minimum.update(format!("Minimum slots · {}", cfg.min_slots), Some(cfg.min_slots.into()), |n| n <= u64::from(cfg.max_slots));
+                maximum.update(format!("Maximum slots · {}", cfg.max_slots), Some(cfg.max_slots.into()), |n| n >= u64::from(cfg.min_slots));
+                rpm.update(format!("Target RPM/account · {}", cfg.rpm_per_slot), Some(cfg.rpm_per_slot), |_| true);
+                interval.update(format!("Active interval · {}", duration(cfg.interval)), Some(cfg.interval), |_| true);
+                standby.update(format!("Standby interval · {}", duration(cfg.standby_interval)), Some(cfg.standby_interval), |_| true);
+                current = s;
             }
-            _=>()
+            Event::UserEvent(Update::Action(event)) => {
+                let id = event.id.0.as_str();
+                let action = match id {
+                    "quit" => { *flow = ControlFlow::Exit; return; }
+                    "status" => {
+                        let strategy = match current.strategy.as_deref() {
+                            Some("fill-first") => "Fill-first · extra accounts may stay idle",
+                            Some("round-robin") => "Round-robin",
+                            _ => "Unknown",
+                        };
+                        let load = if current.codex_rpm.is_none() && current.config.auto && current.config.enabled {
+                            "\nWaiting for a fresh Codex RPM sample"
+                        } else { "" };
+                        message(&format!("{}\n\n{}{load}\n9Router strategy: {strategy}\nAll providers today: {} tokens · {} RPM", summary(&current), current.reason, metric(current.tokens), metric(current.rpm))).show();
+                        return;
+                    }
+                    "quota-details" => {
+                        let rows = quota_rows(&current, unix_now()).collect::<Vec<_>>().join("\n");
+                        message(if rows.is_empty() { "No active account quotas observed yet." } else { &rows }).show();
+                        return;
+                    }
+                    "refresh" => Command::Refresh,
+                    "rotation" => {
+                        rotation.set_checked(current.config.enabled);
+                        Command::Rotation(!current.config.enabled)
+                    }
+                    "auto" => {
+                        auto.set_checked(current.config.auto);
+                        Command::Auto(!current.config.auto)
+                    }
+                    "login" => {
+                        let Ok(on) = startup.is_enabled() else {
+                            login.set_checked(current.config.autostart);
+                            message("Cannot read login setting").show();
+                            return;
+                        };
+                        let result = if on { startup.disable() } else { startup.enable() };
+                        let actual = startup.is_enabled();
+                        login.set_checked(actual.as_ref().copied().unwrap_or(on));
+                        if result.is_err() || actual.ok() != Some(!on) {
+                            message("Cannot update login setting").show();
+                            return;
+                        }
+                        Command::Startup(!on)
+                    }
+                    _ => {
+                        let Some((key, value)) = id.split_once(':') else { return; };
+                        let Ok(value) = value.parse::<u64>() else { return; };
+                        if key == "account" {
+                            if let Some(row) = quota_rows(&current, unix_now()).nth(value as usize) { message(&row).show(); }
+                            return;
+                        }
+                        let (presets, selected) = match key {
+                            "target" => (&target, (!current.config.auto).then_some(current.config.target.into())),
+                            "minimum" => (&minimum, Some(current.config.min_slots.into())),
+                            "maximum" => (&maximum, Some(current.config.max_slots.into())),
+                            "rpm" => (&rpm, Some(current.config.rpm_per_slot)),
+                            "interval" => (&interval, Some(current.config.interval)),
+                            "standby" => (&standby, Some(current.config.standby_interval)),
+                            _ => return,
+                        };
+                        let Some((_, item)) = presets.items.iter().find(|(n, _)| *n == value) else { return; };
+                        item.set_checked(selected == Some(value));
+                        match key {
+                            "target" => {
+                                let slots = value as u8;
+                                let reduction = is_reduction(&current, slots);
+                                if reduction && message(&format!("Switch to manual and reduce from {} to {slots} Codex accounts? Pending requests will be checked, but new requests can arrive during the change.", current.active.len())).set_buttons(MessageButtons::YesNo).show() != MessageDialogResult::Yes {
+                                    return;
+                                }
+                                Command::Target(slots, if reduction { current.active.clone() } else { Vec::new() })
+                            }
+                            "minimum" => Command::Minimum(value as u8),
+                            "maximum" => Command::Maximum(value as u8),
+                            "rpm" => Command::Rpm(value),
+                            "interval" => Command::Interval(value),
+                            "standby" => Command::StandbyInterval(value),
+                            _ => return,
+                        }
+                    }
+                };
+                let _ = tx.send(action);
+            }
+            _ => (),
         }
     });
     let _ = stop.send(());
@@ -159,12 +391,48 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     #[test]
+    fn account_label_anonymizes_and_distinguishes_unknown_from_empty() {
+        let s = Status {
+            active: vec!["missing-id".into(), "active-id".into()],
+            quotas: vec![
+                ("standby-id".into(), Quota::Unknown),
+                (
+                    "active-id".into(),
+                    Quota::Known {
+                        percent: 0.0,
+                        reset_at: Some(3700),
+                    },
+                ),
+            ],
+            ..Status::default()
+        };
+        assert_eq!(
+            quota_rows(&s, 100).collect::<Vec<_>>(),
+            [
+                "Account 1 · Quota unavailable",
+                "Account 2 · ░░░░░░░░░░ 0.0% left · Resets in 1 h",
+            ]
+        );
+    }
+
+    #[test]
+    fn reduction_requires_observed_extra_accounts() {
+        let mut s = Status {
+            active: vec!["a".into(), "b".into(), "c".into()],
+            ..Status::default()
+        };
+        assert!(!is_reduction(&s, 2));
+        s.observed = true;
+        assert!(is_reduction(&s, 2));
+        assert!(!is_reduction(&s, 3));
+    }
+    #[test]
     fn missing_usage_is_not_zero() {
         let mut s = Status::default();
-        assert!(summary(&s).contains("— tokens · — RPM"));
-        s.tokens = Some(12_500_000);
-        s.rpm = Some(0);
+        assert!(summary(&s).contains("— RPM"));
+        s.rpm = Some(60);
+        s.codex_rpm = Some(0);
         s.stale = true;
-        assert!(summary(&s).contains("12.5M tokens · 0 RPM (stale)"));
+        assert!(summary(&s).contains("0 RPM (stale)"));
     }
 }

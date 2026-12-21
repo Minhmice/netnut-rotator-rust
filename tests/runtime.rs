@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use netnut_rotator_rust::{
-    engine::run_cycle,
+    engine::Pool,
     journal::{Config, Journal},
     router::RouterClient,
 };
@@ -27,6 +27,7 @@ struct Scenario {
     fail_after_enable: bool,
     fail_after_disable: bool,
     pending: VecDeque<Value>,
+    codex_total: Option<u64>,
 }
 
 type Shared = Arc<Mutex<Scenario>>;
@@ -75,10 +76,14 @@ impl Fixture {
                     StatusCode::OK
                 }
             }))
+            .route("/api/settings", get(|| async { Json(json!({"fallbackStrategy":"round-robin"})) }))
             .route("/api/usage/stats", get(|State(state): State<Shared>| async move {
                 let mut state = state.lock().unwrap();
                 state.events.push(Event::Pending);
-                Json(state.pending.pop_front().expect("expected pending read"))
+                if let Some(total)=state.codex_total {
+                    return Json(json!({"totalPromptTokens":total,"totalCompletionTokens":0,"byProvider":{"codex":{"requests":total},"other":{"requests":999}},"last10Minutes":vec![json!({"requests":999});10],"pending":{"byAccount":{}}}));
+                }
+                Json(state.pending.pop_front().unwrap_or_else(||json!({"pending":{"byAccount":{}}})))
             }))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -117,11 +122,188 @@ impl Drop for Fixture {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn scheduler_scales_only_from_codex_and_keeps_standbys_cold() {
+    use netnut_rotator_rust::runtime::{Command, Runtime};
+    use tokio::time::{Duration, advance};
+    assert!(
+        std::env::var_os("NETNUT_ENV_FILE").is_none(),
+        "run fixture without a router override"
+    );
+    let mut fixture = Fixture::start(
+        &[
+            ("a", true, 90),
+            ("b", true, 80),
+            ("c", false, 99),
+            ("d", false, 60),
+        ],
+        2,
+    )
+    .await;
+    let data = fixture.dir.path();
+    let file = data.join("fixture.env");
+    std::fs::write(
+        &file,
+        format!(
+            "NINEROUTER_URL={}\nNINEROUTER_PASSWORD=fixture-only",
+            fixture.config.url
+        ),
+    )
+    .unwrap();
+    std::fs::write(data.join("router.env.path"), file.to_str().unwrap()).unwrap();
+    fixture.config.auto = true;
+    let journal = Journal::open(&data.join("state.sqlite3")).unwrap();
+    journal.save_config(&fixture.config).unwrap();
+    journal.save_config(&fixture.config).unwrap();
+    drop(journal);
+    fixture.state.lock().unwrap().codex_total = Some(100);
+    let runtime = Runtime::open(data).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
+    let (states, mut updates) =
+        tokio::sync::mpsc::unbounded_channel::<netnut_rotator_rust::runtime::Status>();
+    let exercise = async {
+        async fn until(mut ready: impl FnMut() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !ready() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "scheduler failed to reach expected state"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+        until(|| {
+            fixture
+                .state
+                .lock()
+                .unwrap()
+                .events
+                .contains(&Event::Quota("d".into()))
+        })
+        .await;
+        // A recorded server request is not yet a completed client read. Queue a
+        // setting change behind the scan before advancing the paused HTTP clock.
+        tx.send(Command::Startup(true)).unwrap();
+        until(|| {
+            updates
+                .try_recv()
+                .is_ok_and(|s| s.observed && s.config.autostart)
+        })
+        .await;
+        let mut total = 100;
+        let mut quota = 90_u8;
+        for minute in 1..=30 {
+            let rpm = if minute <= 2 { 27 } else { 1 };
+            total += rpm;
+            // Wait for both the usage sample and any quota check before advancing
+            // past the HTTP deadline. Load changes at minutes 2 and 12 reset cadence.
+            if matches!(minute, 2 | 5 | 8 | 11 | 12 | 15 | 18 | 21 | 24 | 27 | 30) {
+                quota = if quota == 90 { 95 } else { 90 };
+            }
+            {
+                let mut state = fixture.state.lock().unwrap();
+                state.codex_total = Some(total);
+                state.accounts[0].2 = quota;
+            }
+            advance(Duration::from_secs(60)).await;
+            let expected = if (2..12).contains(&minute) { 3 } else { 2 };
+            until(|| {
+                updates.try_recv().is_ok_and(|s| {
+                    assert!(s.observed, "minute {minute}: {}",s.reason);
+                    s.tokens == Some(total) && s.active.len() == expected && s.codex_rpm == Some(rpm)
+                        && s.quotas.iter().any(|(id,q)| id == "a" && matches!(q,netnut_rotator_rust::rotation::Quota::Known{percent,..} if *percent == f64::from(quota)))
+                })
+            })
+            .await;
+            if minute == 30 {
+                until(|| {
+                    fixture
+                        .state
+                        .lock()
+                        .unwrap()
+                        .events
+                        .iter()
+                        .filter(|e| matches!(e,Event::Quota(a) if a=="d"))
+                        .count()
+                        >= 2
+                })
+                .await;
+            }
+            let state = fixture.state.lock().unwrap();
+            let active = state.accounts.iter().filter(|a| a.1).count();
+            assert_eq!(
+                active,
+                if (2..12).contains(&minute) { 3 } else { 2 },
+                "minute {minute}"
+            );
+            if minute == 1 {
+                assert_eq!(
+                    state
+                        .events
+                        .iter()
+                        .filter(|e| matches!(e,Event::Quota(id) if id=="a"))
+                        .count(),
+                    1
+                );
+            }
+            if minute == 5 {
+                assert_eq!(
+                    state
+                        .events
+                        .iter()
+                        .filter(|e| matches!(e,Event::Quota(id) if id=="a"))
+                        .count(),
+                    3
+                );
+            }
+            assert_eq!(
+                state
+                    .events
+                    .iter()
+                    .filter(|e| matches!(e,Event::Quota(id) if id=="d"))
+                    .count(),
+                if minute < 30 { 1 } else { 2 },
+                "minute {minute}"
+            );
+        }
+        tx.send(Command::Target(4, vec![])).unwrap();
+        until(|| {
+            updates
+                .try_recv()
+                .is_ok_and(|s| s.active.len() == 3 && !s.config.auto)
+        })
+        .await;
+        advance(Duration::from_secs(2)).await;
+        until(|| {
+            updates
+                .try_recv()
+                .is_ok_and(|s| s.active.len() == 4 && !s.config.auto)
+        })
+        .await;
+        assert_eq!(
+            fixture
+                .state
+                .lock()
+                .unwrap()
+                .accounts
+                .iter()
+                .filter(|a| a.1)
+                .count(),
+            4
+        );
+    };
+    tokio::select! {
+        _=runtime.run(rx,|s|{states.send(s.clone()).unwrap();})=>panic!("scheduler stopped"),
+        _=exercise=>(),
+    }
+}
+
 #[tokio::test]
 async fn healthy_pool_reads_only_active_quotas() {
     let fixture = Fixture::start(&[("a", true, 80), ("b", true, 80), ("c", false, 90)], 2).await;
     let journal = fixture.journal();
-    let result = run_cycle(&fixture.client(), &journal, &fixture.config, None)
+    let result = Pool::default()
+        .run_cycle(&fixture.client(), &journal, &fixture.config, None)
         .await
         .unwrap();
     assert_eq!(result.active, ["a", "b"]);
@@ -134,10 +316,80 @@ async fn healthy_pool_reads_only_active_quotas() {
 }
 
 #[tokio::test]
-async fn replacement_reads_back_both_writes_in_order() {
-    let fixture = Fixture::start(&[("a", true, 0), ("b", true, 80), ("c", false, 90)], 2).await;
+async fn automatic_slots_wait_for_valid_load_before_filling() {
+    let mut fixture = Fixture::start(&[("a", true, 90), ("b", false, 90)], 2).await;
+    fixture.config.auto = true;
     let journal = fixture.journal();
-    let result = run_cycle(&fixture.client(), &journal, &fixture.config, None)
+    let mut pool = Pool::default();
+    let client = fixture.client();
+    let stale = pool
+        .run_cycle(&client, &journal, &fixture.config, None)
+        .await
+        .unwrap();
+    assert_eq!(stale.active, ["a"]);
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event, Event::Write(..)))
+    );
+    let live = pool
+        .run_cycle(&client, &journal, &fixture.config, Some(&stale.active))
+        .await
+        .unwrap();
+    assert_eq!(live.active, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn replacement_respects_manual_and_automatic_limits_below_eight() {
+    for auto in [false, true] {
+        let mut fixture =
+            Fixture::start(&[("a", true, 0), ("b", true, 80), ("c", false, 90)], 2).await;
+        fixture.config.auto = auto;
+        if auto {
+            fixture.config.max_slots = 2;
+        }
+        let mut pool = Pool::default();
+        let client = fixture.client();
+        let journal = fixture.journal();
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .push_back(json!({"pending":{"byAccount":{"a":{"codex":1}}}}));
+        let busy = pool
+            .run_cycle(&client, &journal, &fixture.config, None)
+            .await
+            .unwrap();
+        assert_eq!(busy.active, ["a", "b"]);
+        assert!(
+            fixture
+                .events()
+                .iter()
+                .all(|e| !matches!(e, Event::Write(..)))
+        );
+        let result = pool
+            .run_cycle(&client, &journal, &fixture.config, None)
+            .await
+            .unwrap();
+        assert_eq!(result.active, ["b", "c"]);
+        assert!(
+            fixture
+                .events()
+                .iter()
+                .all(|e| !matches!(e,Event::Inventory(ids) if ids.len()>2))
+        );
+    }
+}
+
+#[tokio::test]
+async fn replacement_reads_back_both_writes_in_order() {
+    let mut fixture = Fixture::start(&[("a", true, 0), ("b", true, 80), ("c", false, 90)], 2).await;
+    fixture.config.auto = true;
+    let journal = fixture.journal();
+    let result = Pool::default()
+        .run_cycle(&fixture.client(), &journal, &fixture.config, None)
         .await
         .unwrap();
     assert_eq!(result.active, ["b", "c"]);
@@ -152,6 +404,7 @@ async fn replacement_reads_back_both_writes_in_order() {
             Event::Inventory(vec!["a", "b"]),
             Event::Write("c".into(), true),
             Event::Inventory(vec!["a", "b", "c"]),
+            Event::Pending,
             Event::Write("a".into(), false),
             Event::Inventory(vec!["b", "c"])
         ]
@@ -163,10 +416,13 @@ async fn replacement_reads_back_both_writes_in_order() {
 
 #[tokio::test]
 async fn accepted_enable_with_500_reconciles_after_restart_without_second_enable() {
-    let fixture = Fixture::start(&[("a", true, 0), ("b", true, 80), ("c", false, 90)], 2).await;
+    let mut fixture = Fixture::start(&[("a", true, 0), ("b", true, 80), ("c", false, 90)], 2).await;
+    fixture.config.auto = true;
     fixture.state.lock().unwrap().fail_after_enable = true;
     let journal = fixture.journal();
-    let failure = run_cycle(&fixture.client(), &journal, &fixture.config, None).await;
+    let failure = Pool::default()
+        .run_cycle(&fixture.client(), &journal, &fixture.config, None)
+        .await;
     assert!(failure.is_err());
     let intent = journal.intent().unwrap().unwrap();
     assert!(!intent.confirmed);
@@ -180,7 +436,8 @@ async fn accepted_enable_with_500_reconciles_after_restart_without_second_enable
     drop(journal);
 
     let journal = fixture.journal();
-    let result = run_cycle(&fixture.client(), &journal, &fixture.config, None)
+    let result = Pool::default()
+        .run_cycle(&fixture.client(), &journal, &fixture.config, None)
         .await
         .unwrap();
     assert_eq!(result.active, ["b", "c"]);
@@ -188,6 +445,7 @@ async fn accepted_enable_with_500_reconciles_after_restart_without_second_enable
         fixture.events(),
         [
             Event::Inventory(vec!["a", "b", "c"]),
+            Event::Pending,
             Event::Write("a".into(), false),
             Event::Inventory(vec!["b", "c"])
         ]
@@ -198,11 +456,13 @@ async fn accepted_enable_with_500_reconciles_after_restart_without_second_enable
 
 #[tokio::test]
 async fn lost_disable_reply_requires_readback_without_reissuing_the_write() {
-    let fixture = Fixture::start(&[("a", true, 0), ("b", true, 80), ("c", false, 90)], 2).await;
+    let mut fixture = Fixture::start(&[("a", true, 0), ("b", true, 80), ("c", false, 90)], 2).await;
+    fixture.config.auto = true;
     fixture.state.lock().unwrap().fail_after_disable = true;
     let journal = fixture.journal();
     assert!(
-        run_cycle(&fixture.client(), &journal, &fixture.config, None)
+        Pool::default()
+            .run_cycle(&fixture.client(), &journal, &fixture.config, None)
             .await
             .is_err()
     );
@@ -210,7 +470,8 @@ async fn lost_disable_reply_requires_readback_without_reissuing_the_write() {
     drop(journal);
     fixture.events();
     let journal = fixture.journal();
-    let result = run_cycle(&fixture.client(), &journal, &fixture.config, None)
+    let result = Pool::default()
+        .run_cycle(&fixture.client(), &journal, &fixture.config, None)
         .await
         .unwrap();
     assert_eq!(result.active, ["b", "c"]);
@@ -241,16 +502,53 @@ async fn recovered_retirement_needs_current_pool_authorization() {
         .pending
         .push_back(json!({"pending":{"byAccount":{}}}));
     let previous = ["a".into(), "b".into(), "c".into()];
-    let result = run_cycle(
-        &fixture.client(),
-        &journal,
-        &fixture.config,
-        Some(&previous),
-    )
-    .await
-    .unwrap();
+    let result = Pool::default()
+        .run_cycle(
+            &fixture.client(),
+            &journal,
+            &fixture.config,
+            Some(&previous),
+        )
+        .await
+        .unwrap();
     assert_eq!(result.active, ["a", "d", "c"]);
     assert_eq!(fixture.events(), [Event::Inventory(vec!["a", "d", "c"])]);
+    assert!(journal.intent().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn recovered_replacement_cannot_take_an_already_refilled_slot() {
+    let fixture = Fixture::start(
+        &[
+            ("a", false, 0),
+            ("b", true, 80),
+            ("c", false, 90),
+            ("d", true, 80),
+        ],
+        2,
+    )
+    .await;
+    let journal = fixture.journal();
+    journal
+        .begin(&netnut_rotator_rust::journal::Intent {
+            old: Some("a".into()),
+            new: Some("c".into()),
+            threshold: Some(7),
+            confirmed: false,
+            boosted: false,
+        })
+        .unwrap();
+    let result = Pool::default()
+        .run_cycle(&fixture.client(), &journal, &fixture.config, None)
+        .await
+        .unwrap();
+    assert_eq!(result.active, ["b", "d"]);
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event, Event::Write(..)))
+    );
     assert!(journal.intent().unwrap().is_none());
 }
 
@@ -267,7 +565,8 @@ async fn stale_intent_cannot_enable_a_depleted_standby() {
             boosted: false,
         })
         .unwrap();
-    let result = run_cycle(&fixture.client(), &journal, &fixture.config, None)
+    let result = Pool::default()
+        .run_cycle(&fixture.client(), &journal, &fixture.config, None)
         .await
         .unwrap();
     assert_eq!(result.active, ["a", "b"]);
@@ -286,35 +585,124 @@ async fn disabled_observation_ends_inactive_tenure() {
     fixture.config.enabled = false;
     let journal = fixture.journal();
     journal.save_threshold("a", 9).unwrap();
-    run_cycle(&fixture.client(), &journal, &fixture.config, None)
+    Pool::default()
+        .run_cycle(&fixture.client(), &journal, &fixture.config, None)
         .await
         .unwrap();
     assert_eq!(journal.threshold("a").unwrap(), None);
-    assert_eq!(fixture.events(), [Event::Inventory(vec!["b"])]);
+    assert_eq!(
+        fixture.events(),
+        [Event::Inventory(vec!["b"]), Event::Quota("b".into())]
+    );
 }
 
 #[tokio::test]
-async fn full_three_slot_pool_does_not_turn_any_account_off_or_enable_a_fourth() {
+async fn full_pool_drain_requires_idle_then_recovers_at_seven_after_lost_reply() {
     let fixture = Fixture::start(
         &[
             ("a", true, 0),
             ("b", true, 80),
-            ("c", true, 90),
-            ("d", false, 99),
+            ("c", true, 80),
+            ("d", true, 80),
+            ("e", true, 80),
+            ("f", true, 80),
+            ("g", true, 80),
+            ("h", true, 80),
+            ("i", false, 90),
         ],
-        3,
+        8,
     )
     .await;
     let journal = fixture.journal();
-    let result = run_cycle(&fixture.client(), &journal, &fixture.config, None)
+    let client = fixture.client();
+    let mut pool = Pool::default();
+    let inventory = client.inventory().await.unwrap();
+    assert_eq!(inventory.len(), 9);
+    assert!(client.set_active("i", true).await.is_err());
+    for pending in [
+        json!({}),
+        json!({"pending":{"byAccount":{"a":{"codex":1}}}}),
+    ] {
+        fixture.state.lock().unwrap().pending.push_back(pending);
+        pool.run_cycle(&client, &journal, &fixture.config, None)
+            .await
+            .unwrap();
+        assert!(
+            !fixture
+                .events()
+                .iter()
+                .any(|e| matches!(e, Event::Write(..)))
+        );
+    }
+    fixture.state.lock().unwrap().fail_after_disable = true;
+    assert!(
+        pool.run_cycle(&client, &journal, &fixture.config, None)
+            .await
+            .is_err()
+    );
+    assert!(journal.intent().unwrap().is_some());
+    drop(journal);
+    let result = Pool::default()
+        .run_cycle(&fixture.client(), &fixture.journal(), &fixture.config, None)
         .await
         .unwrap();
-    assert_eq!(result.active, ["a", "b", "c"]);
-    assert!(fixture.events().iter().all(|event| matches!(
-        event,
-        Event::Inventory(_) | Event::Quota(_)
-    ) && *event != Event::Quota("d".into())));
-    assert_eq!(journal.intent().unwrap(), None);
+    assert_eq!(result.active, ["b", "c", "d", "e", "f", "g", "h", "i"]);
+    let events = fixture.events();
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e,Event::Inventory(ids) if ids.len()>8))
+    );
+    assert_eq!(
+        events
+            .into_iter()
+            .filter(|e| matches!(e, Event::Write(..)))
+            .collect::<Vec<_>>(),
+        [
+            Event::Write("a".into(), false),
+            Event::Write("i".into(), true)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn standby_scan_reuses_results_but_revalidates_the_chosen_candidate() {
+    let fixture = Fixture::start(
+        &[
+            ("a", true, 80),
+            ("b", true, 80),
+            ("c", false, 99),
+            ("d", false, 85),
+        ],
+        2,
+    )
+    .await;
+    let journal = fixture.journal();
+    let client = fixture.client();
+    let mut pool = Pool::default();
+    pool.run_cycle(&client, &journal, &fixture.config, None)
+        .await
+        .unwrap();
+    pool.refresh_standbys(&client, 1800).await;
+    let first = fixture.events();
+    assert!(first.contains(&Event::Quota("c".into())) && first.contains(&Event::Quota("d".into())));
+    pool.refresh_standbys(&client, 1800).await;
+    assert!(fixture.events().is_empty());
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.accounts[0].2 = 0;
+        state.accounts[2].2 = 5;
+    }
+    let result = pool
+        .run_cycle(&client, &journal, &fixture.config, None)
+        .await
+        .unwrap();
+    assert_eq!(result.active, ["b", "d"]);
+    let events = fixture.events();
+    assert!(!events.contains(&Event::Write("c".into(), true)));
+    assert!(
+        events.contains(&Event::Quota("c".into())) && events.contains(&Event::Quota("d".into()))
+    );
 }
 
 #[tokio::test]
@@ -322,7 +710,8 @@ async fn retirement_requires_fresh_pending_read_and_holds_on_missing_or_positive
     let fixture = Fixture::start(&[("a", true, 80), ("b", true, 80), ("c", true, 0)], 2).await;
     let journal = fixture.journal();
     let authorized = ["a".into(), "b".into(), "c".into()];
-    let result = run_cycle(&fixture.client(), &journal, &fixture.config, None)
+    let result = Pool::default()
+        .run_cycle(&fixture.client(), &journal, &fixture.config, None)
         .await
         .unwrap();
     assert_eq!(result.active, ["a", "b", "c"]);
@@ -344,14 +733,15 @@ async fn retirement_requires_fresh_pending_read_and_holds_on_missing_or_positive
         idle.clone(),
     ]);
     for _ in 0..3 {
-        let result = run_cycle(
-            &fixture.client(),
-            &journal,
-            &fixture.config,
-            Some(&authorized),
-        )
-        .await
-        .unwrap();
+        let result = Pool::default()
+            .run_cycle(
+                &fixture.client(),
+                &journal,
+                &fixture.config,
+                Some(&authorized),
+            )
+            .await
+            .unwrap();
         assert_eq!(result.active, ["a", "b", "c"]);
         assert!(
             fixture
@@ -367,14 +757,15 @@ async fn retirement_requires_fresh_pending_read_and_holds_on_missing_or_positive
         .unwrap()
         .pending
         .push_back(json!({"pending":{"byAccount":{}}}));
-    let result = run_cycle(
-        &fixture.client(),
-        &journal,
-        &fixture.config,
-        Some(&authorized),
-    )
-    .await
-    .unwrap();
+    let result = Pool::default()
+        .run_cycle(
+            &fixture.client(),
+            &journal,
+            &fixture.config,
+            Some(&authorized),
+        )
+        .await
+        .unwrap();
     assert_eq!(result.active, ["a", "b"]);
     let events = fixture.events();
     assert_eq!(

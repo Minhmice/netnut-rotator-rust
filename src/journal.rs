@@ -12,6 +12,11 @@ pub struct Config {
     pub interval: u64,
     pub target: u8,
     pub autostart: bool,
+    pub auto: bool,
+    pub min_slots: u8,
+    pub max_slots: u8,
+    pub rpm_per_slot: u64,
+    pub standby_interval: u64,
 }
 
 impl Default for Config {
@@ -19,9 +24,14 @@ impl Default for Config {
         Self {
             url: String::new(),
             enabled: false,
-            interval: 60,
+            interval: 180,
             target: 2,
             autostart: false,
+            auto: false,
+            min_slots: 2,
+            max_slots: 8,
+            rpm_per_slot: 10,
+            standby_interval: 1800,
         }
     }
 }
@@ -39,13 +49,28 @@ pub struct Journal(Connection);
 
 impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
-        db.execute_batch(
+        let mut db = Connection::open(path)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let legacy: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('settings'))
+                 AND NOT EXISTS (SELECT 1 FROM pragma_table_info('settings') WHERE name = 'auto')",
+            [],
+            |row| row.get(0),
+        )?;
+        if legacy {
+            tx.execute_batch("ALTER TABLE settings RENAME TO legacy_settings;")?;
+        }
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS settings (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                url TEXT NOT NULL, enabled INTEGER NOT NULL, interval INTEGER NOT NULL,
-                target INTEGER NOT NULL CHECK (target IN (2, 3)), autostart INTEGER NOT NULL,
-                boosted_id TEXT
+                url TEXT NOT NULL, enabled INTEGER NOT NULL,
+                interval INTEGER NOT NULL CHECK (interval BETWEEN 15 AND 3600),
+                target INTEGER NOT NULL CHECK (target BETWEEN 2 AND 8), autostart INTEGER NOT NULL,
+                boosted_id TEXT,
+                auto INTEGER NOT NULL, min_slots INTEGER NOT NULL CHECK (min_slots BETWEEN 2 AND 8),
+                max_slots INTEGER NOT NULL CHECK (max_slots BETWEEN min_slots AND 8),
+                rpm_per_slot INTEGER NOT NULL CHECK (rpm_per_slot BETWEEN 1 AND 1000),
+                standby_interval INTEGER NOT NULL CHECK (standby_interval BETWEEN 60 AND 86400)
             );
             CREATE TABLE IF NOT EXISTS handoff (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -57,23 +82,47 @@ impl Journal {
             );",
         )?;
         let defaults = Config::default();
-        db.execute(
-            "INSERT INTO settings VALUES (1, ?1, ?2, ?3, ?4, ?5, NULL)
+        if legacy {
+            tx.execute(
+                "INSERT INTO settings
+                 SELECT singleton, url, enabled, CASE WHEN interval = 60 THEN ?1 ELSE interval END,
+                        target, autostart, boosted_id, ?2, ?3, ?4, ?5, ?6
+                 FROM legacy_settings",
+                params![
+                    defaults.interval,
+                    defaults.auto,
+                    defaults.min_slots,
+                    defaults.max_slots,
+                    defaults.rpm_per_slot,
+                    defaults.standby_interval
+                ],
+            )?;
+            tx.execute_batch("DROP TABLE legacy_settings;")?;
+        }
+        tx.execute(
+            "INSERT INTO settings VALUES (1, ?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(singleton) DO NOTHING",
             params![
                 defaults.url,
                 defaults.enabled,
                 defaults.interval,
                 defaults.target,
-                defaults.autostart
+                defaults.autostart,
+                defaults.auto,
+                defaults.min_slots,
+                defaults.max_slots,
+                defaults.rpm_per_slot,
+                defaults.standby_interval
             ],
         )?;
+        tx.commit()?;
         Ok(Self(db))
     }
 
     pub fn config(&self) -> Result<Config> {
         self.0.query_row(
-            "SELECT url, enabled, interval, target, autostart FROM settings WHERE singleton = 1",
+            "SELECT url, enabled, interval, target, autostart, auto, min_slots, max_slots,
+                    rpm_per_slot, standby_interval FROM settings WHERE singleton = 1",
             [],
             |row| {
                 Ok(Config {
@@ -82,6 +131,11 @@ impl Journal {
                     interval: row.get(2)?,
                     target: row.get(3)?,
                     autostart: row.get(4)?,
+                    auto: row.get(5)?,
+                    min_slots: row.get(6)?,
+                    max_slots: row.get(7)?,
+                    rpm_per_slot: row.get(8)?,
+                    standby_interval: row.get(9)?,
                 })
             },
         )
@@ -108,7 +162,8 @@ impl Journal {
         }
         tx.execute(
             "UPDATE settings SET url = ?1, enabled = ?2, interval = ?3, target = ?4,
-             autostart = ?5, boosted_id = CASE WHEN ?6 THEN NULL ELSE boosted_id END
+             autostart = ?5, boosted_id = CASE WHEN ?6 THEN NULL ELSE boosted_id END,
+             auto = ?7, min_slots = ?8, max_slots = ?9, rpm_per_slot = ?10, standby_interval = ?11
              WHERE singleton = 1",
             params![
                 config.url,
@@ -116,7 +171,12 @@ impl Journal {
                 config.interval,
                 config.target,
                 config.autostart,
-                changed
+                changed,
+                config.auto,
+                config.min_slots,
+                config.max_slots,
+                config.rpm_per_slot,
+                config.standby_interval
             ],
         )?;
         tx.commit()

@@ -306,7 +306,7 @@ impl RouterClient {
             return Err(RouterError::InventoryGuard);
         };
         if previous == active
-            || (active && authorized.values().filter(|&&state| state).count() >= 3)
+            || (active && authorized.values().filter(|&&state| state).count() >= 8)
         {
             return Err(RouterError::InventoryGuard);
         }

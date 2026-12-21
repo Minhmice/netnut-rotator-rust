@@ -21,10 +21,18 @@ fn activation_readback_precedes_deactivation() {
 }
 
 #[test]
-fn ambiguous_writes_are_read_before_recovery_and_never_open_a_fourth_slot() {
+fn ambiguous_writes_resume_without_opening_a_ninth_slot() {
     assert_eq!(next_step(false, Some(true), None, 2, true), Flow::Hold);
     assert_eq!(
-        next_step(false, Some(true), Some(false), 3, true),
+        next_step(false, Some(true), Some(false), 8, true),
+        Flow::Drain
+    );
+    assert_eq!(
+        next_step(false, Some(false), Some(false), 7, true),
+        Flow::Enable
+    );
+    assert_eq!(
+        next_step(false, Some(true), Some(false), 9, true),
         Flow::Hold
     );
     assert_eq!(

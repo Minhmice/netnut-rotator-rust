@@ -58,40 +58,42 @@ pub struct DecisionInput<'a> {
 }
 
 pub fn decide(input: &DecisionInput<'_>) -> Decision {
-    if !matches!(input.target, 2 | 3) {
-        return Decision::Hold("Target must be 2 or 3 slots");
+    if !(2..=8).contains(&input.target) {
+        return Decision::Hold("Target must be 2–8 slots");
     }
 
     let active = || input.accounts.iter().filter(|account| account.active);
     let count = active().count();
-    if count > 3 {
-        return Decision::Hold("More than 3 active slots; reconcile manually");
+    if count > 8 {
+        return Decision::Hold("More than 8 active slots; reconcile manually");
     }
     let target = usize::from(input.target);
     if count > target {
         if !input.retire_authorized {
-            return Decision::Hold("Confirm retirement in Settings");
+            return Decision::Hold("Confirm slot retirement");
         }
         let Some(pending) = input.pending else {
-            return Decision::Hold("Fresh per-account pending requests unavailable");
+            return Decision::Hold("Pending request counts unavailable");
         };
-        let healthy = active()
-            .filter(|account| account.above_threshold() == Some(true))
-            .count();
-        if healthy < 2 {
-            return Decision::Hold("Need two healthy slots before retirement");
+        let is_healthy = |account: &Account| account.above_threshold() == Some(true);
+        let healthy = active().filter(|account| is_healthy(account)).count();
+        if healthy < target {
+            return Decision::Hold("Not enough healthy slots to retire");
         }
+        let quota = |account: &Account| account.quota.valid().map_or(-1.0, |(percent, _)| percent);
+        let is_boosted = |account: &Account| Some(account.id.as_str()) == input.boosted_id;
         return active()
-            .filter(|account| healthy == 3 || account.above_threshold() != Some(true))
+            .filter(|account| healthy > target || !is_healthy(account))
             .filter(|account| pending.get(&account.id).copied().unwrap_or(0) == 0)
-            .min_by_key(|account| {
-                (
-                    Some(account.id.as_str()) != input.boosted_id,
-                    account.id.as_str(),
-                )
+            .min_by(|a, b| {
+                is_healthy(a)
+                    .cmp(&is_healthy(b))
+                    .then_with(|| quota(a).total_cmp(&quota(b)))
+                    .then_with(|| is_boosted(b).cmp(&is_boosted(a)))
+                    .then_with(|| a.id.cmp(&b.id))
             })
             .map_or(
-                Decision::Hold("Eligible retirement slot has pending requests"),
+                Decision::Hold("Retirement waiting for pending requests"),
                 |account| Decision::Retire(account.id.clone()),
             );
     }
@@ -107,16 +109,13 @@ pub fn decide(input: &DecisionInput<'_>) -> Decision {
     if !fill && old.is_none() {
         return Decision::Keep;
     }
-    if count == 3 {
-        return Decision::Hold("Handoff deferred at 3 active slots");
-    }
 
     let standbys = || input.accounts.iter().filter(|account| !account.active);
     if !input.standbys_read {
         return if standbys().next().is_some() {
             Decision::ReadStandbys
         } else {
-            Decision::Keep
+            Decision::Hold("No eligible Codex standby")
         };
     }
     let next = standbys()
@@ -131,7 +130,7 @@ pub fn decide(input: &DecisionInput<'_>) -> Decision {
                 .then_with(|| a.0.cmp(b.0))
         });
     match (old, next) {
-        (_, None) => Decision::Keep,
+        (_, None) => Decision::Hold("No eligible Codex standby"),
         (None, Some((new, _, _))) => Decision::Fill(new.clone()),
         (Some(old), Some((new, _, _))) => Decision::Replace {
             old: old.id.clone(),

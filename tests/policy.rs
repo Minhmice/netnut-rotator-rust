@@ -87,7 +87,7 @@ fn replacement_ranks_fresh_eligible_standbys_by_quota_reset_and_id() {
         }
     );
     data.accounts = &accounts[..5];
-    assert_eq!(decide(&data), Decision::Keep);
+    assert_eq!(decide(&data), Decision::Hold("No eligible Codex standby"));
 }
 
 #[test]
@@ -103,25 +103,50 @@ fn vacant_slot_fills_without_retiring_unknown_incumbent() {
 }
 
 #[test]
-fn three_active_accounts_block_handoff_and_more_than_three_block_reconciliation() {
-    let accounts = [
-        active("old", Quota::AccountFault, 5),
-        active("b", known(70.0, None), 10),
-        active("c", known(80.0, None), 10),
-        active("d", known(90.0, None), 10),
-        standby("new", known(99.0, None)),
-    ];
-    let mut data = input(&accounts[..3], 3);
-    assert!(matches!(decide(&data), Decision::Hold(_)));
-    data.accounts = &accounts;
-    data.target = 2;
+fn fills_and_replaces_at_every_supported_target() {
+    for target in 2..=8 {
+        let mut accounts: Vec<_> = (1..target)
+            .map(|id| active(&id.to_string(), known(80.0, None), 10))
+            .collect();
+        accounts.push(standby("new", known(99.0, None)));
+        let mut data = input(&accounts, target);
+        assert_eq!(decide(&data), Decision::ReadStandbys);
+        data.standbys_read = true;
+        assert_eq!(decide(&data), Decision::Fill("new".into()));
+
+        accounts.push(active("old", Quota::AccountFault, 5));
+        let mut data = input(&accounts, target);
+        assert_eq!(decide(&data), Decision::ReadStandbys);
+        data.standbys_read = true;
+        assert_eq!(
+            decide(&data),
+            Decision::Replace {
+                old: "old".into(),
+                new: "new".into()
+            },
+        );
+    }
+}
+
+#[test]
+fn invalid_targets_and_capacity_overruns_hold() {
+    let accounts: Vec<_> = (0..9)
+        .map(|id| active(&id.to_string(), known(80.0, None), 10))
+        .collect();
+    for target in [0, 1, 9, u8::MAX] {
+        assert_eq!(
+            decide(&input(&accounts[..2], target)),
+            Decision::Hold("Target must be 2–8 slots")
+        );
+    }
+    let pending = HashMap::new();
+    let mut data = input(&accounts, 8);
     data.retire_authorized = true;
-    data.standbys_read = true;
-    let empty = HashMap::new();
-    data.pending = Some(&empty);
-    assert!(matches!(decide(&data), Decision::Hold(_)));
-    data.target = 4;
-    assert!(matches!(decide(&data), Decision::Hold(_)));
+    data.pending = Some(&pending);
+    assert_eq!(
+        decide(&data),
+        Decision::Hold("More than 8 active slots; reconcile manually")
+    );
 }
 
 #[test]
@@ -129,7 +154,7 @@ fn retirement_needs_authorization_fresh_pending_and_two_healthy_survivors() {
     let mut accounts = [
         active("a", known(70.0, None), 5),
         active("b", known(80.0, None), 10),
-        active("boost", known(90.0, None), 10),
+        active("boost", known(70.0, None), 10),
     ];
     let empty = HashMap::new();
     let mut data = input(&accounts, 2);
@@ -141,6 +166,8 @@ fn retirement_needs_authorization_fresh_pending_and_two_healthy_survivors() {
     assert!(matches!(decide(&data), Decision::Hold(_)));
     data.pending = Some(&empty);
     assert_eq!(decide(&data), Decision::Retire("boost".into()));
+    data.boosted_id = Some("b");
+    assert_eq!(decide(&data), Decision::Retire("a".into()));
     let busy = HashMap::from([("a".into(), 1), ("b".into(), 0), ("boost".into(), 1)]);
     data.pending = Some(&busy);
     assert_eq!(decide(&data), Decision::Retire("b".into()));
@@ -150,8 +177,34 @@ fn retirement_needs_authorization_fresh_pending_and_two_healthy_survivors() {
     data.retire_authorized = true;
     data.pending = Some(&busy);
     assert!(matches!(decide(&data), Decision::Hold(_)));
+    data.pending = Some(&empty);
+    assert_eq!(decide(&data), Decision::Retire("boost".into()));
     accounts[0].quota = known(5.0, None);
     let mut data = input(&accounts, 2);
+    data.retire_authorized = true;
+    data.pending = Some(&empty);
+    assert!(matches!(decide(&data), Decision::Hold(_)));
+}
+
+#[test]
+fn retirement_keeps_target_healthy_survivors_and_prefers_unhealthy() {
+    let mut accounts: Vec<_> = (0..5)
+        .map(|id| active(&id.to_string(), known(40.0, None), 5))
+        .collect();
+    accounts.push(active("spent", known(5.0, None), 5));
+    accounts.push(active("fault", Quota::AccountFault, 5));
+    let empty = HashMap::new();
+    let busy = HashMap::from([("fault".into(), 1), ("spent".into(), 1)]);
+    let mut data = input(&accounts, 5);
+    data.retire_authorized = true;
+    data.boosted_id = Some("0");
+    data.pending = Some(&empty);
+    assert_eq!(decide(&data), Decision::Retire("fault".into()));
+    data.pending = Some(&busy);
+    assert!(matches!(decide(&data), Decision::Hold(_)));
+
+    accounts[0].quota = Quota::Unknown;
+    let mut data = input(&accounts, 5);
     data.retire_authorized = true;
     data.pending = Some(&empty);
     assert!(matches!(decide(&data), Decision::Hold(_)));
