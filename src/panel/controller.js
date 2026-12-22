@@ -3,6 +3,7 @@ const glyphs = {
   settings:
     "M4 7h5m4 0h7M4 17h10m4 0h2M13 7a2 2 0 1 1-4 0a2 2 0 1 1 4 0M18 17a2 2 0 1 1-4 0a2 2 0 1 1 4 0",
   back: "M15 6l-6 6 6 6",
+  pin: "M9 3h6m-5 0-1 8-3 3v1h12v-1l-3-3-1-8m-2 12v6",
   next: "M9 6l6 6-6 6",
   refresh: "M20 12a8 8 0 1 1-2.4-5.7L20 9m0-6v6h-6",
   expand: "M4 10V4h6M14 4h6v6M20 14v6h-6M10 20H4v-6",
@@ -28,6 +29,7 @@ const btn = (key, title, img = key) =>
 let state,
   win,
   compact,
+  pinned = false,
   settings = false,
   page = 0,
   group = 0,
@@ -101,6 +103,7 @@ function render(focus = "") {
   $(".app").innerHTML =
     `<div class="chrome"><div class="brand">${logo}Netnut Rotator</div>
     <div class="controls"><span class="linkState ${label === "Online" ? "good" : "warn"}"><i class="dot"></i>${label}</span>
+    <button class="action" data-go="pin" title="Always on top" aria-label="Always on top" aria-pressed="${pinned}">${icon("pin")}</button>
     ${settings ? btn("settings", "Back", "back") : btn("compact", compact ? "Expand" : "Pocket", compact ? "expand" : "shrink") + btn("settings", "Settings")}</div></div>
     <div class="panelBody">${settings ? prefs() : compact ? pocket() : [overview, roster, pulse, orbit][page]()}</div>
     ${
@@ -125,12 +128,18 @@ function render(focus = "") {
   focusAccount = 0;
 }
 
-function receive(next, initialCompact, windows) {
+function setPinned(value) {
+  pinned = value;
+  $('[data-go="pin"]').setAttribute('aria-pressed', String(value));
+}
+
+function receive(next, initialCompact, windows, initialPin = false) {
   const first = !state,
     prior = state;
   state = next;
   if (first) {
     win = windows;
+    pinned = initialPin;
     compact = initialCompact;
     render();
     arrive("open", { page, group, range, compact });
@@ -165,8 +174,8 @@ function receive(next, initialCompact, windows) {
 }
 
 function move(k) {
-  if (k === "close") {
-    send("close");
+  if (k === "close" || k === "pin") {
+    send(k);
     return;
   }
   if (k === "pause" || k === "refresh") {
@@ -227,6 +236,11 @@ function move(k) {
   }
 }
 
+document.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 || !e.isPrimary || !e.target.closest(".chrome") || e.target.closest("button")) return;
+  e.preventDefault();
+  send("drag");
+});
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-go]");
   if (b) {
@@ -271,8 +285,8 @@ document.addEventListener("contextmenu", (e) => e.preventDefault());
 reduce.addEventListener("change", stopMotion);
 // WebView2 briefly blurs while focus moves from the host HWND to its child.
 window.addEventListener("blur", () => {
-  if (win) setTimeout(() => {
-    if (!document.hasFocus()) send("blur");
+  if (win && !pinned) setTimeout(() => {
+    if (!pinned && !document.hasFocus()) send("blur");
   }, 100);
 });
 setInterval(() => {

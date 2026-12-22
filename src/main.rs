@@ -21,19 +21,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&data)?;
     let background = env::args_os().skip(1).any(|arg| arg == "--background");
     #[cfg(windows)]
-    let activation = activation::Activation::new(&data)?;
+    let activation = std::sync::Arc::new(activation::Activation::new(&data)?);
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(data.join("app.lock"))?;
+    #[cfg(windows)]
+    if !activation.claim(&lock, background)? {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
     if let Err(e) = fs2::FileExt::try_lock_exclusive(&lock) {
         if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
-            #[cfg(windows)]
-            if !background {
-                activation.request()?;
-            }
             return Ok(());
         }
         return Err(e.into());

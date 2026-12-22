@@ -1,11 +1,10 @@
 use crate::desktop::Update;
 use netnut_rotator_rust::{rotation::Quota, runtime::Status};
 use serde_json::{Value, json};
-use std::{collections::HashMap, error::Error};
+use std::{collections::HashMap, error::Error, fs, io, path::PathBuf};
 use tao::{
     dpi::{PhysicalPosition, PhysicalSize},
     event_loop::{EventLoopProxy, EventLoopWindowTarget},
-    monitor::MonitorHandle,
     window::{Window, WindowBuilder, WindowId},
 };
 use tray_icon::Rect;
@@ -78,6 +77,10 @@ impl Labels {
     }
 }
 
+fn dimensions(compact: bool) -> (f64, f64) {
+    if compact { (328., 300.) } else { (408., 610.) }
+}
+
 fn bounds(
     anchor: Rect,
     origin: PhysicalPosition<i32>,
@@ -94,12 +97,9 @@ fn bounds(
     let below = anchor.position.y as i32 + anchor.size.height as i32 + gap;
     let up = above - top > bottom - below;
     let available = if up { above - top } else { bottom - below };
-    let h = px(if compact { 300.0 } else { 610.0 })
-        .min(available)
-        .max(1);
-    let w = px(if compact { 328.0 } else { 408.0 })
-        .min(size.width as i32 - 2 * gap)
-        .max(1);
+    let (width, height) = dimensions(compact);
+    let h = px(height).min(available).max(1);
+    let w = px(width).min(size.width as i32 - 2 * gap).max(1);
     let left = origin.x + gap;
     let right = origin.x + size.width as i32 - gap - w;
     let position = PhysicalPosition::new(
@@ -109,12 +109,60 @@ fn bounds(
     (position, PhysicalSize::new(w as u32, h as u32))
 }
 
+#[derive(Default, serde::Deserialize, serde::Serialize, PartialEq, Clone, Copy)]
+struct Placement {
+    pinned: bool,
+    position: Option<(i32, i32)>,
+}
+
+impl Placement {
+    fn load(path: &std::path::Path) -> Self {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &std::path::Path) -> io::Result<()> {
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, serde_json::to_vec(self)?)?;
+        fs::rename(temp, path)
+    }
+}
+
+fn floating_bounds(
+    (x, y): (i32, i32),
+    origin: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    scale: f64,
+    compact: bool,
+) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    let gap = (8. * scale).round() as i32;
+    let fit = |coord: i32, start: i32, span: u32, length: f64| {
+        let length = ((length * scale).round() as i32)
+            .min(span as i32 - 2 * gap)
+            .max(1);
+        let min = start + gap;
+        (
+            coord.clamp(min, (start + span as i32 - gap - length).max(min)),
+            length as u32,
+        )
+    };
+    let (width, height) = dimensions(compact);
+    let (left, w) = fit(x, origin.x, size.width, width);
+    let (top, h) = fit(y, origin.y, size.height, height);
+    (PhysicalPosition::new(left, top), PhysicalSize::new(w, h))
+}
+
 // Drop the webview before its parent. No browser process is created on tray startup.
 pub(super) struct Panel {
     view: WebView,
     _context: WebContext,
     window: Window,
-    monitor: MonitorHandle,
+    placement_path: PathBuf,
+    saved: Placement,
+    pinned: bool,
+    initial: PhysicalPosition<i32>,
     anchor: Rect,
     labels: Labels,
     ready: bool,
@@ -127,22 +175,34 @@ impl Panel {
         anchor: Rect,
         compact: bool,
     ) -> Result<Self, Box<dyn Error>> {
-        let monitor = events
-            .monitor_from_point(anchor.position.x, anchor.position.y)
-            .or_else(|| events.primary_monitor())
-            .ok_or("No display available")?;
-        let (pos, size) = bounds(
-            anchor,
-            monitor.position(),
-            monitor.size(),
-            monitor.scale_factor(),
-            compact,
-        );
+        let data = crate::data_dir()?;
+        let placement_path = data.join("panel.json");
+        let saved = Placement::load(&placement_path);
+        let restored = saved.position.and_then(|(x, y)| {
+            events
+                .available_monitors()
+                .find(|m| {
+                    let origin = m.position();
+                    let size = m.size();
+                    (origin.x..origin.x + size.width as i32).contains(&x)
+                        && (origin.y..origin.y + size.height as i32).contains(&y)
+                })
+                .map(|m| floating_bounds((x, y), m.position(), m.size(), m.scale_factor(), compact))
+        });
+        let (pos, size) = if let Some(restored) = restored {
+            restored
+        } else {
+            let m = events
+                .monitor_from_point(anchor.position.x, anchor.position.y)
+                .or_else(|| events.primary_monitor())
+                .ok_or("No display available")?;
+            bounds(anchor, m.position(), m.size(), m.scale_factor(), compact)
+        };
         let builder = WindowBuilder::new()
             .with_title("Netnut Rotator")
             .with_decorations(false)
             .with_resizable(false)
-            .with_always_on_top(true)
+            .with_always_on_top(saved.pinned)
             .with_visible(false)
             .with_position(pos)
             .with_inner_size(size);
@@ -155,7 +215,7 @@ impl Panel {
         };
         let window = builder.build(events)?;
         let id = window.id();
-        let mut context = WebContext::new(Some(crate::data_dir()?.join("WebView")));
+        let mut context = WebContext::new(Some(data.join("WebView")));
         // NavigateToString reports a data URI on WebView2, WKWebView uses about:blank.
         let loaded = std::cell::Cell::new(false);
         let web = WebViewBuilder::new_with_web_context(&mut context)
@@ -183,7 +243,10 @@ impl Panel {
             view,
             _context: context,
             window,
-            monitor,
+            placement_path,
+            saved,
+            pinned: saved.pinned,
+            initial: pos,
             anchor,
             labels: Labels::default(),
             ready: false,
@@ -192,18 +255,53 @@ impl Panel {
     pub fn id(&self) -> WindowId {
         self.window.id()
     }
-    #[cfg(target_os = "macos")]
-    pub fn visible(&self) -> bool {
-        self.ready
+    pub fn dismiss_on_blur(&self) -> bool {
+        self.ready && !self.pinned
     }
-    pub fn resize(&self, compact: bool) {
-        let (pos, size) = bounds(
-            self.anchor,
-            self.monitor.position(),
-            self.monitor.size(),
-            self.monitor.scale_factor(),
-            compact,
-        );
+    pub fn drag(&self) {
+        let _ = self.window.drag_window();
+    }
+    pub fn toggle_pin(&mut self) {
+        self.pinned = !self.pinned;
+        self.window.set_always_on_top(self.pinned);
+        let _ = self
+            .view
+            .evaluate_script(&format!("setPinned({})", self.pinned));
+        self.persist();
+    }
+    fn floating_position(&self) -> Option<(i32, i32)> {
+        let pos = self.window.outer_position().ok()?;
+        (self.saved.position.is_some() || pos != self.initial).then_some((pos.x, pos.y))
+    }
+    fn persist(&mut self) {
+        let next = Placement {
+            pinned: self.pinned,
+            position: self.floating_position().or(self.saved.position),
+        };
+        if next != self.saved {
+            match next.save(&self.placement_path) {
+                Ok(()) => self.saved = next,
+                Err(e) => eprintln!("Cannot save window placement: {e}"),
+            }
+        }
+    }
+    pub fn resize(&mut self, compact: bool) {
+        let Some(m) = self.window.current_monitor() else {
+            return;
+        };
+        let (pos, size) = if let Some(xy) = self.floating_position() {
+            floating_bounds(xy, m.position(), m.size(), m.scale_factor(), compact)
+        } else {
+            let result = bounds(
+                self.anchor,
+                m.position(),
+                m.size(),
+                m.scale_factor(),
+                compact,
+            );
+            self.initial = result.0;
+            result
+        };
         self.window.set_inner_size(size);
         self.window.set_outer_position(pos);
     }
@@ -213,9 +311,11 @@ impl Panel {
         }
         self.ready = true;
         let data = self.labels.snapshot(status);
-        let _ = self
-            .view
-            .evaluate_script(&format!("receive({data},{compact},{})", cfg!(windows)));
+        let _ = self.view.evaluate_script(&format!(
+            "receive({data},{compact},{},{})",
+            cfg!(windows),
+            self.pinned
+        ));
         self.window.set_visible(true);
         self.focus();
     }
@@ -233,10 +333,48 @@ impl Panel {
     }
 }
 
+impl Drop for Panel {
+    fn drop(&mut self) {
+        if self.ready {
+            self.persist();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use netnut_rotator_rust::engine::AccountView;
+    #[test]
+    fn restores_pin_and_clamps_expansion_on_a_scaled_secondary_monitor() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("panel.json");
+        let saved = Placement {
+            pinned: true,
+            position: Some((-42, 670)),
+        };
+        saved.save(&path).unwrap();
+        let restored = Placement::load(&path);
+        assert!(restored.pinned);
+        let (pos, size) = floating_bounds(
+            restored.position.unwrap(),
+            (-1280, 0).into(),
+            (1280, 720).into(),
+            1.5,
+            false,
+        );
+        assert_eq!((pos.x, pos.y), (-624, 12));
+        assert_eq!((size.width, size.height), (612, 696));
+        Placement {
+            pinned: false,
+            position: Some((pos.x, pos.y)),
+        }
+        .save(&path)
+        .unwrap();
+        assert!(!Placement::load(&path).pinned);
+        fs::write(&path, b"{").unwrap();
+        assert!(Placement::load(&path).position.is_none());
+    }
     #[test]
     fn panel_never_receives_router_identity_or_unscoped_usage() {
         let mut s = Status {

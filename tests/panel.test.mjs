@@ -56,6 +56,24 @@ test('desktop panel', { timeout: 15000 }, async t => {
     assert.equal(await page.inputValue('[name=interval]'), '180');
   });
 
+  await t.test('drag excludes controls and pin survives refresh and pocket mode', async () => {
+    const pin = page.getByRole('button', { name: 'Always on top' });
+    await page.locator('.brand').click({ button: 'right' });
+    await page.locator('.brand').click();
+    await pin.click();
+    assert.deepEqual(await page.evaluate(() => sent), ['ready', 'drag', 'pin']);
+    await page.evaluate(() => setPinned(true));
+    await push();
+    await page.click('[data-go=compact]');
+    await page.setViewportSize({ width: 328, height: 300 });
+    assert.equal(await pin.getAttribute('aria-pressed'), 'true');
+    assert.ok(await page.locator('.chrome').evaluate(el => el.scrollWidth <= el.clientWidth));
+    await pin.press('Enter');
+    assert.equal(await page.evaluate(() => sent.at(-1)), 'pin');
+    await page.evaluate(() => setPinned(false));
+    assert.equal(await pin.getAttribute('aria-pressed'), 'false');
+  });
+
   await t.test('reduced motion cancels the range highlight without masking 1h', async () => {
     await page.click('nav [data-go=page2]');
     await page.emulateMedia({ reducedMotion: 'no-preference' });

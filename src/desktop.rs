@@ -24,6 +24,8 @@ pub(crate) enum Update {
     State(Box<Status>),
     Toggle(tray_icon::Rect),
     Show,
+    #[cfg(windows)]
+    Activate,
     Panel(tao::window::WindowId, String),
 }
 fn metric(v: Option<u64>) -> String {
@@ -137,7 +139,7 @@ fn message(text: &str) -> MessageDialog {
 pub fn run(
     runtime: Runtime,
     background: bool,
-    #[cfg(windows)] activation: crate::activation::Activation,
+    #[cfg(windows)] activation: Arc<crate::activation::Activation>,
 ) -> Result<(), Box<dyn Error>> {
     let mut events = EventLoopBuilder::<Update>::with_user_event().build();
     #[cfg(target_os = "macos")]
@@ -255,7 +257,7 @@ pub fn run(
     }));
     let panel_proxy = events.create_proxy();
     #[cfg(windows)]
-    activation.listen(panel_proxy.clone())?;
+    activation.clone().listen(panel_proxy.clone())?;
     let proxy = events.create_proxy();
     let mut panel: Option<crate::panel::Panel> = None;
     let mut compact = false;
@@ -277,7 +279,13 @@ pub fn run(
     let mut initialized = false;
     let mut failure = None;
     events.run_return(|event, target_loop, flow| {
+        if matches!(flow, ControlFlow::ExitWithCode(_)) { return; }
         *flow = ControlFlow::Wait;
+        #[cfg(windows)]
+        let event = if matches!(event, Event::UserEvent(Update::Activate)) {
+            let _ = activation.acknowledge();
+            Event::UserEvent(Update::Show)
+        } else { event };
         match event {
             Event::NewEvents(StartCause::Init) => {
                 if let Some(builder) = builder.take() {
@@ -316,7 +324,7 @@ pub fn run(
             }
             Event::WindowEvent { window_id, event:WindowEvent::CloseRequested, .. } if panel.as_ref().is_some_and(|p| p.id()==window_id) => panel=None,
             #[cfg(target_os="macos")]
-            Event::WindowEvent { window_id, event:WindowEvent::Focused(false), .. } if panel.as_ref().is_some_and(|p| p.id()==window_id && p.visible()) => {
+            Event::WindowEvent { window_id, event:WindowEvent::Focused(false), .. } if panel.as_ref().is_some_and(|p| p.id()==window_id && p.dismiss_on_blur()) => {
                 dismissed=Some(std::time::Instant::now());
                 panel=None;
             }
@@ -324,6 +332,9 @@ pub fn run(
                 let Some(p) = panel.as_mut().filter(|p| p.id()==id) else {return;};
                 match request.as_str() {
                     "ready" => p.show(&current, compact),
+                    "drag" => p.drag(),
+                    "pin" => p.toggle_pin(),
+                    "blur" if !p.dismiss_on_blur() => return,
                     "blur" | "close" => {
                         if request=="blur" { dismissed=Some(std::time::Instant::now()); }
                         panel=None;
