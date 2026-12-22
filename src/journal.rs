@@ -45,6 +45,15 @@ pub struct Intent {
     pub boosted: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Activity {
+    pub samples: Vec<(u64, Option<u64>)>,
+    pub changes: Vec<(u64, usize, usize)>,
+}
+
+const RPM_HISTORY_SECONDS: u64 = 24 * 60 * 60;
+const CHANGE_LIMIT: usize = 8;
+
 pub struct Journal(Connection);
 
 impl Journal {
@@ -79,6 +88,13 @@ impl Journal {
             );
             CREATE TABLE IF NOT EXISTS thresholds (
                 id TEXT PRIMARY KEY NOT NULL, threshold INTEGER NOT NULL CHECK (threshold BETWEEN 5 AND 10)
+            );
+            CREATE TABLE IF NOT EXISTS activity_rpm (
+                minute INTEGER PRIMARY KEY, rpm INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS activity_changes (
+                id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+                before_count INTEGER NOT NULL, after_count INTEGER NOT NULL
             );",
         )?;
         let defaults = Config::default();
@@ -158,7 +174,9 @@ impl Journal {
                     "cannot change router with a pending handoff".into(),
                 ));
             }
-            tx.execute("DELETE FROM thresholds", [])?;
+            tx.execute_batch(
+                "DELETE FROM thresholds; DELETE FROM activity_rpm; DELETE FROM activity_changes;",
+            )?;
         }
         tx.execute(
             "UPDATE settings SET url = ?1, enabled = ?2, interval = ?3, target = ?4,
@@ -180,6 +198,55 @@ impl Journal {
             ],
         )?;
         tx.commit()
+    }
+
+    pub fn record_rpm(&self, at: u64, rpm: Option<u64>) -> Result<()> {
+        let minute = at - at % 60;
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO activity_rpm VALUES (?1, ?2)
+             ON CONFLICT(minute) DO UPDATE SET rpm = excluded.rpm",
+            params![minute, rpm],
+        )?;
+        tx.execute(
+            "DELETE FROM activity_rpm WHERE minute <= (SELECT MAX(minute) FROM activity_rpm) - ?1",
+            [RPM_HISTORY_SECONDS],
+        )?;
+        tx.commit()
+    }
+
+    pub fn record_change(&self, at: u64, before: usize, after: usize) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO activity_changes (at, before_count, after_count) VALUES (?1, ?2, ?3)",
+            params![at, before, after],
+        )?;
+        tx.execute(
+            "DELETE FROM activity_changes WHERE id IN (
+                 SELECT id FROM activity_changes ORDER BY at DESC, id DESC LIMIT -1 OFFSET ?1
+             )",
+            [CHANGE_LIMIT],
+        )?;
+        tx.commit()
+    }
+
+    pub fn activity(&self, now: u64) -> Result<Activity> {
+        let mut rpm = self.0.prepare(
+            "SELECT minute, rpm FROM activity_rpm WHERE minute > ?1 - ?2 AND minute <= ?1
+             ORDER BY minute",
+        )?;
+        let samples = rpm
+            .query_map(params![now, RPM_HISTORY_SECONDS], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_>>()?;
+        let mut changes = self.0.prepare(
+            "SELECT at, before_count, after_count FROM activity_changes ORDER BY at DESC, id DESC",
+        )?;
+        let changes = changes
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_>>()?;
+        Ok(Activity { samples, changes })
     }
 
     pub fn intent(&self) -> Result<Option<Intent>> {
@@ -268,5 +335,90 @@ impl Journal {
             [id],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_migrates_settings_and_clears_only_after_router_switch_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite");
+        let journal = Journal::open(&path).unwrap();
+        let mut config = journal.config().unwrap();
+        config.url = "http://127.0.0.1:9998".into();
+        journal.save_config(&config).unwrap();
+        journal
+            .0
+            .execute_batch("DROP TABLE activity_rpm; DROP TABLE activity_changes;")
+            .unwrap();
+        drop(journal);
+
+        let journal = Journal::open(&path).unwrap();
+        assert_eq!(journal.config().unwrap().url, config.url);
+        assert!(journal.activity(60).unwrap().samples.is_empty());
+        journal.record_rpm(60, Some(0)).unwrap();
+        journal.record_change(60, 2, 2).unwrap();
+        config.enabled = true;
+        journal.save_config(&config).unwrap();
+        assert_eq!(journal.activity(60).unwrap().samples, vec![(60, Some(0))]);
+        config.url = "http://127.0.0.1:9999".into();
+        let target = config.target;
+        config.target = 0;
+        assert!(journal.save_config(&config).is_err());
+        assert_eq!(journal.activity(60).unwrap().changes, vec![(60, 2, 2)]);
+        config.target = target;
+        journal.save_config(&config).unwrap();
+        let activity = journal.activity(60).unwrap();
+        assert!(activity.samples.is_empty());
+        assert!(activity.changes.is_empty());
+    }
+
+    #[test]
+    fn activity_keeps_minute_points_and_eight_latest_changes() {
+        let journal = Journal::open(Path::new(":memory:")).unwrap();
+        let now = 90_000;
+        journal.record_rpm(now - 86_400, Some(99)).unwrap();
+        journal.record_rpm(now - 86_340, Some(3)).unwrap();
+        journal.record_rpm(now - 121, Some(4)).unwrap();
+        journal.record_rpm(now - 120, Some(8)).unwrap();
+        journal.record_rpm(now - 119, None).unwrap();
+        journal.record_rpm(now, Some(0)).unwrap();
+        for at in 0..10 {
+            journal.record_change(at, 2, 3).unwrap();
+        }
+        journal.record_change(9, 3, 2).unwrap();
+        let activity = journal.activity(now).unwrap();
+        assert_eq!(
+            activity.samples,
+            vec![
+                (now - 86_340, Some(3)),
+                (now - 180, Some(4)),
+                (now - 120, None),
+                (now, Some(0))
+            ]
+        );
+        assert_eq!(activity.changes.len(), 8);
+        assert_eq!(activity.changes[..2], [(9, 3, 2), (9, 2, 3)]);
+        assert_eq!(activity.changes[7], (3, 2, 3));
+        assert!(journal.activity(now + 86_400).unwrap().samples.is_empty());
+        assert_eq!(
+            journal
+                .0
+                .query_row("SELECT count(*) FROM activity_rpm", [], |row| row
+                    .get::<_, usize>(0))
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            journal
+                .0
+                .query_row("SELECT count(*) FROM activity_changes", [], |row| row
+                    .get::<_, usize>(0))
+                .unwrap(),
+            8
+        );
     }
 }

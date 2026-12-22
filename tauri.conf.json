@@ -2,7 +2,7 @@
   "productName": "Netnut Rotator",
   "identifier": "com.netnutrotator.desktop",
   "bundle": {
-    "windows": { "webviewInstallMode": { "type": "skip" } },
+    "windows": { "webviewInstallMode": { "type": "downloadBootstrapper" } },
     "active": true,
     "targets": ["nsis", "dmg"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico", "icons/icon.icns"]

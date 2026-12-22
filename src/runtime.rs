@@ -1,6 +1,6 @@
 use crate::{
-    engine::Pool,
-    journal::{Config, Journal},
+    engine::{AccountView, Pool, now_ms},
+    journal::{Activity, Config, Journal},
     rotation::Quota,
     router::{RouterClient, validate_url},
     scaling::Demand,
@@ -8,6 +8,7 @@ use crate::{
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -67,6 +68,12 @@ pub struct Status {
     pub observed: bool,
     pub active: Vec<String>,
     pub tokens: Option<u64>,
+    pub codex_tokens: Option<u64>,
+    pub accounts: Arc<[AccountView]>,
+    pub pending: Option<u64>,
+    pub activity: Arc<Activity>,
+    pub history_error: bool,
+    pub checking: bool,
     pub rpm: Option<u64>,
     pub codex_rpm: Option<u64>,
     pub desired: u8,
@@ -90,6 +97,12 @@ pub enum Command {
     StandbyInterval(u64),
 }
 
+enum NextCheck {
+    Scheduled,
+    ContinueHandoff,
+    AfterStandbys,
+}
+
 pub struct Runtime {
     journal: Journal,
     data: PathBuf,
@@ -99,6 +112,7 @@ pub struct Runtime {
     demand: Demand,
     pool: Pool,
     last_usage: Option<Instant>,
+    pending_by_account: Option<std::collections::HashMap<String, u64>>,
 }
 impl Runtime {
     pub fn open(data: &Path) -> rusqlite::Result<Self> {
@@ -117,6 +131,7 @@ impl Runtime {
             demand: Demand::default(),
             pool: Pool::default(),
             last_usage: None,
+            pending_by_account: None,
         })
     }
     fn connect(&mut self) -> Result<(), &'static str> {
@@ -136,6 +151,7 @@ impl Runtime {
         self.demand = Demand::default();
         self.pool = Pool::default();
         self.last_usage = None;
+        self.pending_by_account = None;
         self.client = Some(client);
         self.status = Status {
             desired: config.target,
@@ -222,6 +238,25 @@ impl Runtime {
         Ok(())
     }
 
+    fn update_accounts(&mut self) {
+        let accounts = self.pool.account_views(self.status.config.standby_interval);
+        self.status.accounts = accounts.into();
+        self.update_pending();
+    }
+
+    fn update_pending(&mut self) {
+        let s = &mut self.status;
+        s.pending = self
+            .pending_by_account
+            .as_ref()
+            .filter(|_| s.observed)
+            .and_then(|counts| {
+                s.accounts.iter().try_fold(0u64, |sum, a| {
+                    sum.checked_add(counts.get(&a.id).copied().unwrap_or(0))
+                })
+            });
+    }
+
     async fn measure(&mut self) -> bool {
         let client = self.client.as_ref().unwrap();
         let now = Instant::now();
@@ -231,10 +266,27 @@ impl Runtime {
             .demand
             .sample(now, sample.as_ref().and_then(|v| v.codex_requests));
         s.stale = sample.is_none();
+        self.pending_by_account = None;
         if let Some(sample) = sample {
             s.tokens = sample.tokens;
+            s.codex_tokens = sample.codex_tokens;
             s.rpm = sample.rpm;
+            self.pending_by_account = sample.pending;
         }
+        // The initial sample has no rate. Do not erase an existing point after a restart.
+        let at = now_ms() / 1000;
+        let record = if self.last_usage.is_some() || s.codex_rpm.is_some() {
+            self.journal.record_rpm(at, s.codex_rpm)
+        } else {
+            Ok(())
+        };
+        s.history_error = record.is_err();
+        match self.journal.activity(at) {
+            Ok(activity) => s.activity = Arc::new(activity),
+            Err(_) => s.history_error = true,
+        }
+        self.update_pending();
+        let s = &mut self.status;
         self.last_usage = s.codex_rpm.map(|_| now);
         if !s.config.auto
             || !s.config.enabled
@@ -254,7 +306,7 @@ impl Runtime {
         next != current || s.active.len() < usize::from(s.config.min_slots)
     }
 
-    async fn check(&mut self) -> bool {
+    async fn check(&mut self) -> NextCheck {
         let s = &mut self.status;
         let mut cfg = s.config.clone();
         let usable = self
@@ -298,19 +350,42 @@ impl Runtime {
                         self.retire = None;
                     }
                 }
+                let at = obs.checked_at / 1000;
+                if s.observed
+                    && (s.active.len() != obs.active.len()
+                        || s.active.iter().any(|id| !obs.active.contains(id)))
+                {
+                    match self
+                        .journal
+                        .record_change(at, s.active.len(), obs.active.len())
+                        .and_then(|_| self.journal.activity(at))
+                    {
+                        Ok(activity) => s.activity = Arc::new(activity),
+                        Err(_) => s.history_error = true,
+                    }
+                }
                 s.observed = true;
-                s.updated_at = Some(obs.checked_at / 1000);
+                s.updated_at = Some(at);
                 s.active = obs.active;
                 s.quotas = obs.quotas;
                 s.reason = obs.reason;
-                obs.changed && (s.active.len() < usize::from(cfg.target) || self.retire.is_some())
+                if obs.needs_standbys {
+                    NextCheck::AfterStandbys
+                } else if obs.changed
+                    && (s.active.len() < usize::from(cfg.target) || self.retire.is_some())
+                {
+                    NextCheck::ContinueHandoff
+                } else {
+                    NextCheck::Scheduled
+                }
             }
             Err(_) => {
                 s.reason = "9Router or storage unavailable · slots may be stale";
                 s.observed = false;
+                s.pending = None;
                 self.retire = None;
                 self.demand.reset_window();
-                false
+                NextCheck::Scheduled
             }
         }
     }
@@ -328,6 +403,7 @@ impl Runtime {
         let mut check = Instant::now();
         let mut usage = check;
         let mut standby = check;
+        let mut resume_after_scan = false;
         loop {
             let connected = self.client.is_some();
             tokio::select! {biased;
@@ -339,7 +415,7 @@ impl Runtime {
                     match self.apply(action){
                         Err(e)=>self.status.reason=e,
                         Ok(())=>{
-                            if refresh{check=Instant::now();}
+                            if refresh{check=Instant::now();self.status.checking=true;}
                             if reschedule{check=Instant::now()+Duration::from_secs(self.status.config.interval);}
                             if scan{standby=Instant::now();}
                         }
@@ -350,15 +426,35 @@ impl Runtime {
                     if self.measure().await {check=Instant::now();}
                 }
                 _=sleep_until(check),if connected=>{
-                    let again=self.check().await;
-                    check=Instant::now()+Duration::from_secs(if again{2}else{self.status.config.interval});
-                    publish(&self.status);
-                    if !again{self.status.strategy=self.client.as_ref().unwrap().strategy().await.ok().flatten();}
+                    let next = self.check().await;
+                    self.status.checking = false;
+                    if self.status.observed { self.update_accounts(); }
+                    resume_after_scan = matches!(next, NextCheck::AfterStandbys);
+                    check = Instant::now() + Duration::from_secs(match next {
+                        NextCheck::ContinueHandoff => 2,
+                        _ => self.status.config.interval,
+                    });
+                    if resume_after_scan {
+                        standby = Instant::now();
+                    } else if matches!(next, NextCheck::Scheduled) {
+                        publish(&self.status);
+                        let strategy = self.client.as_ref().unwrap().strategy().await.ok().flatten();
+                        if strategy == self.status.strategy { continue; }
+                        self.status.strategy = strategy;
+                    }
                 }
                 _=sleep_until(standby),if connected=>{
-                    let seconds=self.status.config.standby_interval;
-                    self.pool.refresh_standbys(self.client.as_ref().unwrap(),seconds).await;
-                    standby=Instant::now()+Duration::from_secs(seconds);
+                    let seconds = self.status.config.standby_interval;
+                    if !self.pool.refresh_standby_batch(self.client.as_ref().unwrap(), seconds).await {
+                        standby = Instant::now() + Duration::from_secs(seconds);
+                        if self.status.observed {
+                            self.update_accounts();
+                            publish(&self.status);
+                        }
+                        if resume_after_scan {
+                            check = Instant::now();
+                        }
+                    }
                     continue;
                 }
             }

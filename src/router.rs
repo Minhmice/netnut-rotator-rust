@@ -1,6 +1,6 @@
 use crate::{
     rotation::{Account, Quota},
-    usage::{UsageSample, parse_usage},
+    usage::UsageSample,
 };
 use reqwest::{
     Client, Method, Response, StatusCode, Url,
@@ -83,6 +83,8 @@ impl RouterClient {
         let base = Url::parse(&validate_url(url)?).map_err(|_| RouterError::InvalidUrl)?;
         let http = Client::builder()
             .timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(65))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
@@ -179,8 +181,16 @@ impl RouterClient {
     pub async fn inventory(&self) -> Result<Vec<Account>, RouterError> {
         let mut authorized = self.inventory.lock().await;
         authorized.clear();
-        let mut ids = HashMap::new();
         let mut accounts = Vec::new();
+        *authorized = self.read_inventory(Some(&mut accounts)).await?;
+        Ok(accounts)
+    }
+
+    async fn read_inventory(
+        &self,
+        mut accounts: Option<&mut Vec<Account>>,
+    ) -> Result<HashMap<String, bool>, RouterError> {
+        let mut ids = HashMap::new();
         let mut expected = None;
         for page in 1.. {
             let mut url = self.endpoint(&["api", "providers", "client"]);
@@ -213,29 +223,30 @@ impl RouterClient {
                 active,
             } in connections
             {
-                if provider != "codex"
-                    || id.trim().is_empty()
-                    || matches!(id.as_str(), "." | "..")
-                    || ids.insert(id.clone(), active).is_some()
+                if provider != "codex" || id.trim().is_empty() || matches!(id.as_str(), "." | "..")
                 {
                     return Err(RouterError::InvalidResponse);
                 }
-                accounts.push(Account {
-                    id,
-                    active,
-                    quota: Quota::Unknown,
-                    threshold: None,
-                });
+                if let Some(rows) = &mut accounts {
+                    rows.push(Account {
+                        id: id.clone(),
+                        active,
+                        quota: Quota::Unknown,
+                        threshold: None,
+                    });
+                }
+                if ids.insert(id, active).is_some() {
+                    return Err(RouterError::InvalidResponse);
+                }
             }
-            if accounts.len() > total {
+            if ids.len() > total {
                 return Err(RouterError::InvalidResponse);
             }
             if page >= total_pages {
-                if accounts.len() != total {
+                if ids.len() != total {
                     return Err(RouterError::InvalidResponse);
                 }
-                *authorized = ids;
-                return Ok(accounts);
+                return Ok(ids);
             }
         }
         unreachable!()
@@ -269,10 +280,10 @@ impl RouterClient {
                 Quota::Unknown
             }
             status if status.is_success() => response
-                .json::<Value>()
+                .json::<QuotaResponse>()
                 .await
                 .ok()
-                .and_then(|body| parse_quota(&body))
+                .and_then(parse_quota)
                 .unwrap_or(Quota::Unknown),
             _ => Quota::Unknown,
         }
@@ -281,21 +292,28 @@ impl RouterClient {
     pub async fn usage(&self) -> Result<UsageSample, RouterError> {
         let mut url = self.endpoint(&["api", "usage", "stats"]);
         url.query_pairs_mut().append_pair("period", "today");
-        Ok(parse_usage(&self.get(url).await?))
+        self.get(url).await
     }
 
     pub async fn strategy(&self) -> Result<Option<String>, RouterError> {
-        let body: Value = self.get(self.endpoint(&["api", "settings"])).await?;
-        let Some(settings) = body.as_object() else {
-            return Err(RouterError::InvalidResponse);
-        };
-        if settings.contains_key("error") {
-            return Err(RouterError::InvalidResponse);
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Settings {
+            #[serde(default)]
+            provider_strategies: Value,
+            #[serde(default)]
+            fallback_strategy: Value,
+            #[serde(default, rename = "error", deserialize_with = "reject_error")]
+            _error: (),
         }
-        let value = body["providerStrategies"]["codex"]["fallbackStrategy"]
+        fn reject_error<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+            Err(serde::de::Error::custom("invalid router settings"))
+        }
+        let body: Settings = self.get(self.endpoint(&["api", "settings"])).await?;
+        let value = body.provider_strategies["codex"]["fallbackStrategy"]
             .as_str()
             .filter(|v| !v.is_empty())
-            .or_else(|| body["fallbackStrategy"].as_str().filter(|v| !v.is_empty()))
+            .or_else(|| body.fallback_strategy.as_str().filter(|v| !v.is_empty()))
             .unwrap_or("fill-first");
         Ok(matches!(value, "fill-first" | "round-robin").then(|| value.to_owned()))
     }
@@ -310,8 +328,12 @@ impl RouterClient {
         {
             return Err(RouterError::InventoryGuard);
         }
-        // No writes on the previous snapshot, even when this request has an ambiguous outcome.
-        authorized.clear();
+        // Quota checks can outlive the inventory that authorized the activation.
+        // Compare under the same lock and consume the authorization even on failure.
+        let snapshot = std::mem::take(&mut *authorized);
+        if active && self.read_inventory(None).await? != snapshot {
+            return Err(RouterError::InventoryGuard);
+        }
         let response = self
             .request(
                 Method::PUT,
@@ -332,26 +354,44 @@ fn success(response: Response) -> Result<Response, RouterError> {
     }
 }
 
-fn parse_quota(body: &Value) -> Option<Quota> {
-    if ["error", "message"]
-        .iter()
-        .any(|field| !body[*field].is_null() && body[*field].as_str() != Some(""))
-    {
+#[derive(Deserialize)]
+struct QuotaResponse {
+    error: Option<String>,
+    message: Option<String>,
+    quotas: Quotas,
+}
+
+#[derive(Deserialize)]
+struct Quotas {
+    session: Session,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Session {
+    total: f64,
+    remaining: Option<f64>,
+    #[serde(default)]
+    used: Value,
+    #[serde(default)]
+    reset_at: Value,
+}
+
+fn parse_quota(body: QuotaResponse) -> Option<Quota> {
+    if body.error.is_some_and(|s| !s.is_empty()) || body.message.is_some_and(|s| !s.is_empty()) {
         return None;
     }
-    let session = &body["quotas"]["session"];
-    let total = session["total"].as_f64().filter(|&v| v > 0.0)?;
-    let remaining = if session["remaining"].is_null() {
-        total - session["used"].as_f64()?
-    } else {
-        session["remaining"].as_f64()?
-    };
-    if !(0.0..=total).contains(&remaining) {
+    let session = body.quotas.session;
+    let total = session.total;
+    let remaining = session
+        .remaining
+        .or_else(|| Some(total - session.used.as_f64()?))?;
+    if total <= 0.0 || !(0.0..=total).contains(&remaining) {
         return None;
     }
     Some(Quota::Known {
         percent: remaining / total * 100.0,
-        reset_at: parse_reset(&session["resetAt"]),
+        reset_at: parse_reset(&session.reset_at),
     })
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "netnut-rotator-rust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.94.1"
 default-run = "netnut-rotator-rust"
@@ -17,9 +17,10 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tao", "dep:tray-icon", "dep:rfd", "dep:image", "dep:auto-launch"]
+desktop = ["dep:tao", "dep:tray-icon", "dep:rfd", "dep:image", "dep:auto-launch", "dep:wry"]
 
 [dependencies]
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"], optional = true }
 dotenvy = "0.15"
 auto-launch = { version = "0.6", optional = true }
 tao = { version = "0.38", default-features = false, features = ["rwh_06"], optional = true }
@@ -42,5 +43,8 @@ tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = "symbols"

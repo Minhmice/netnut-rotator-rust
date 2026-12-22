@@ -28,6 +28,7 @@ struct Scenario {
     fail_after_disable: bool,
     pending: VecDeque<Value>,
     codex_total: Option<u64>,
+    standby_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 type Shared = Arc<Mutex<Scenario>>;
@@ -59,9 +60,15 @@ impl Fixture {
                 Json(json!({"connections": connections, "pagination": {"page": 1, "total": connections.len(), "totalPages": 1}}))
             }))
             .route("/api/usage/{id}", get(|State(state): State<Shared>, Path(id): Path<String>| async move {
-                let mut state = state.lock().unwrap();
-                let remaining = state.accounts.iter().find(|a| a.0 == id).unwrap().2;
-                state.events.push(Event::Quota(id));
+                let (remaining, gate) = {
+                    let mut state = state.lock().unwrap();
+                    let (_, active, remaining) = *state.accounts.iter().find(|a| a.0 == id).unwrap();
+                    state.events.push(Event::Quota(id));
+                    (remaining, if active { None } else { state.standby_gate.clone() })
+                };
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
                 Json(json!({"quotas": {"session": {"total": 100, "remaining": remaining}}}))
             }))
             .route("/api/providers/{id}", put(|State(state): State<Shared>, Path(id): Path<String>, Json(body): Json<Value>| async move {
@@ -103,6 +110,30 @@ impl Fixture {
         }
     }
 
+    fn runtime(&self) -> netnut_rotator_rust::runtime::Runtime {
+        assert!(
+            std::env::var_os("NETNUT_ENV_FILE").is_none(),
+            "run fixture without a router override"
+        );
+        let data = self.dir.path();
+        let file = data.join("fixture.env");
+        std::fs::write(
+            &file,
+            format!(
+                "NINEROUTER_URL={}\nNINEROUTER_PASSWORD=fixture-only",
+                self.config.url
+            ),
+        )
+        .unwrap();
+        std::fs::write(data.join("router.env.path"), file.to_str().unwrap()).unwrap();
+        let journal = Journal::open(&data.join("state.sqlite3")).unwrap();
+        // Saving a new router disables rotation until explicitly enabled.
+        journal.save_config(&self.config).unwrap();
+        journal.save_config(&self.config).unwrap();
+        drop(journal);
+        netnut_rotator_rust::runtime::Runtime::open(data).unwrap()
+    }
+
     fn journal(&self) -> Journal {
         Journal::open(&self.dir.path().join("journal.sqlite")).unwrap()
     }
@@ -124,12 +155,8 @@ impl Drop for Fixture {
 
 #[tokio::test(start_paused = true)]
 async fn scheduler_scales_only_from_codex_and_keeps_standbys_cold() {
-    use netnut_rotator_rust::runtime::{Command, Runtime};
+    use netnut_rotator_rust::runtime::Command;
     use tokio::time::{Duration, advance};
-    assert!(
-        std::env::var_os("NETNUT_ENV_FILE").is_none(),
-        "run fixture without a router override"
-    );
     let mut fixture = Fixture::start(
         &[
             ("a", true, 90),
@@ -140,24 +167,9 @@ async fn scheduler_scales_only_from_codex_and_keeps_standbys_cold() {
         2,
     )
     .await;
-    let data = fixture.dir.path();
-    let file = data.join("fixture.env");
-    std::fs::write(
-        &file,
-        format!(
-            "NINEROUTER_URL={}\nNINEROUTER_PASSWORD=fixture-only",
-            fixture.config.url
-        ),
-    )
-    .unwrap();
-    std::fs::write(data.join("router.env.path"), file.to_str().unwrap()).unwrap();
     fixture.config.auto = true;
-    let journal = Journal::open(&data.join("state.sqlite3")).unwrap();
-    journal.save_config(&fixture.config).unwrap();
-    journal.save_config(&fixture.config).unwrap();
-    drop(journal);
     fixture.state.lock().unwrap().codex_total = Some(100);
-    let runtime = Runtime::open(data).unwrap();
+    let runtime = fixture.runtime();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
     let (states, mut updates) =
         tokio::sync::mpsc::unbounded_channel::<netnut_rotator_rust::runtime::Status>();
@@ -185,9 +197,18 @@ async fn scheduler_scales_only_from_codex_and_keeps_standbys_cold() {
         // setting change behind the scan before advancing the paused HTTP clock.
         tx.send(Command::Startup(true)).unwrap();
         until(|| {
-            updates
-                .try_recv()
-                .is_ok_and(|s| s.observed && s.config.autostart)
+            updates.try_recv().is_ok_and(|s| {
+                if !s.observed || !s.config.autostart {
+                    return false;
+                }
+                assert_eq!(
+                    s.accounts.iter().filter(|a| a.ready && !a.active).count(),
+                    2
+                );
+                assert_eq!(s.pending, Some(0));
+                assert_eq!(s.codex_tokens, None);
+                true
+            })
         })
         .await;
         let mut total = 100;
@@ -299,6 +320,106 @@ async fn scheduler_scales_only_from_codex_and_keeps_standbys_cold() {
 }
 
 #[tokio::test]
+async fn pause_preempts_periodic_and_fill_scans_between_batches() {
+    use netnut_rotator_rust::runtime::{Command, Status};
+    use tokio::{
+        sync::{Semaphore, mpsc},
+        time::{Duration, timeout},
+    };
+    for target in [2, 3] {
+        let fixture = Fixture::start(
+            &[
+                ("a", true, 80),
+                ("b", true, 80),
+                ("c", false, 90),
+                ("d", false, 90),
+                ("e", false, 90),
+                ("f", false, 90),
+                ("g", false, 99),
+                ("h", false, 90),
+            ],
+            target,
+        )
+        .await;
+        let gate = Arc::new(Semaphore::new(0));
+        fixture.state.lock().unwrap().standby_gate = Some(gate.clone());
+        let runtime = fixture.runtime();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (states, mut updates) = mpsc::unbounded_channel::<Status>();
+        let exercise = async {
+            while fixture
+                .state
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::Quota(_)))
+                .count()
+                < 6
+            {
+                tokio::task::yield_now().await;
+            }
+            tx.send(Command::Rotation(false)).unwrap();
+            gate.add_permits(4);
+            while updates.recv().await.unwrap().config.enabled {}
+            assert!(
+                !fixture
+                    .events()
+                    .iter()
+                    .any(|e| matches!(e, Event::Write(..)))
+            );
+            gate.add_permits(8);
+            if target == 3 {
+                tx.send(Command::Rotation(true)).unwrap();
+                while updates.recv().await.unwrap().active.len() != 3 {}
+                assert!(fixture.events().contains(&Event::Write("g".into(), true)));
+            }
+        };
+        tokio::select! {
+            _ = runtime.run(rx, |s| states.send(s.clone()).unwrap()) => panic!("scheduler stopped"),
+            result = timeout(Duration::from_secs(2), exercise) => result.expect("pause or resume blocked by standby scan"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn fill_resumes_after_all_standby_batches_without_waiting_for_the_active_timer() {
+    let fixture = Fixture::start(
+        &[
+            ("a", true, 90),
+            ("b", true, 90),
+            ("c", false, 50),
+            ("d", false, 70),
+            ("e", false, 80),
+            ("f", false, 60),
+            ("g", false, 99),
+            ("h", false, 55),
+        ],
+        3,
+    )
+    .await;
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (states, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let filled = async {
+        while let Some(active) = updates.recv().await {
+            if active == ["a", "b", "g"] {
+                return;
+            }
+        }
+        panic!("scheduler stopped");
+    };
+    tokio::select! {
+        _ = fixture.runtime().run(rx, |s| states.send(s.active.clone()).unwrap()) => panic!("scheduler stopped"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(2), filled) => result.expect("fill did not resume"),
+    }
+    let writes: Vec<_> = fixture
+        .events()
+        .into_iter()
+        .filter(|e| matches!(e, Event::Write(..)))
+        .collect();
+    assert_eq!(writes, [Event::Write("g".into(), true)]);
+}
+#[tokio::test]
 async fn healthy_pool_reads_only_active_quotas() {
     let fixture = Fixture::start(&[("a", true, 80), ("b", true, 80), ("c", false, 90)], 2).await;
     let journal = fixture.journal();
@@ -340,6 +461,80 @@ async fn automatic_slots_wait_for_valid_load_before_filling() {
     assert_eq!(live.active, ["a", "b"]);
 }
 
+#[tokio::test]
+async fn lowering_auto_cap_does_not_refill_drift_or_force_early_retirement() {
+    let mut fixture = Fixture::start(
+        &[
+            ("a", true, 90),
+            ("b", true, 90),
+            ("c", true, 90),
+            ("d", true, 90),
+            ("e", true, 90),
+        ],
+        5,
+    )
+    .await;
+    fixture.config.auto = true;
+    fixture.config.max_slots = 3;
+    fixture.state.lock().unwrap().codex_total = Some(150);
+    let mut pool = Pool::default();
+    let client = fixture.client();
+    let journal = fixture.journal();
+    let previous = ["a".into(), "b".into(), "c".into(), "d".into(), "e".into()];
+    for count in [5, 4] {
+        fixture.state.lock().unwrap().accounts[4].1 = count == 5;
+        let result = pool
+            .run_cycle(&client, &journal, &fixture.config, Some(&previous))
+            .await
+            .unwrap();
+        assert_eq!(result.active, previous[..count]);
+        assert!(
+            !fixture
+                .events()
+                .iter()
+                .any(|e| matches!(e, Event::Write(..)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn activation_requires_unchanged_inventory_after_quota_checks() {
+    let fixture = Fixture::start(
+        &[
+            ("a", true, 90),
+            ("b", true, 90),
+            ("c", true, 90),
+            ("d", true, 90),
+            ("e", true, 90),
+            ("f", true, 90),
+            ("g", true, 90),
+            ("h", false, 90),
+            ("i", false, 90),
+        ],
+        8,
+    )
+    .await;
+    let client = fixture.client();
+    client.inventory().await.unwrap();
+    fixture.state.lock().unwrap().accounts[7].1 = true;
+    assert!(client.set_active("i", true).await.is_err());
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::Write(..)))
+    );
+    assert_eq!(
+        client
+            .inventory()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|a| a.active)
+            .count(),
+        8
+    );
+}
 #[tokio::test]
 async fn replacement_respects_manual_and_automatic_limits_below_eight() {
     for auto in [false, true] {
@@ -401,6 +596,7 @@ async fn replacement_reads_back_both_writes_in_order() {
     assert_eq!(
         observed,
         [
+            Event::Inventory(vec!["a", "b"]),
             Event::Inventory(vec!["a", "b"]),
             Event::Write("c".into(), true),
             Event::Inventory(vec!["a", "b", "c"]),
@@ -683,10 +879,10 @@ async fn standby_scan_reuses_results_but_revalidates_the_chosen_candidate() {
     pool.run_cycle(&client, &journal, &fixture.config, None)
         .await
         .unwrap();
-    pool.refresh_standbys(&client, 1800).await;
+    assert!(!pool.refresh_standby_batch(&client, 1800).await);
     let first = fixture.events();
     assert!(first.contains(&Event::Quota("c".into())) && first.contains(&Event::Quota("d".into())));
-    pool.refresh_standbys(&client, 1800).await;
+    assert!(!pool.refresh_standby_batch(&client, 1800).await);
     assert!(fixture.events().is_empty());
     {
         let mut state = fixture.state.lock().unwrap();

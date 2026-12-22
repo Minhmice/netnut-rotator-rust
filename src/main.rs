@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod desktop;
+mod panel;
 use netnut_rotator_rust::runtime::Runtime;
 use std::{env, fs, io, path::PathBuf};
 fn data_dir() -> io::Result<PathBuf> {

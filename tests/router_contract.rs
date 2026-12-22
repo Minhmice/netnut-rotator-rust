@@ -7,7 +7,7 @@ use axum::{
 use netnut_rotator_rust::{
     rotation::Quota,
     router::{RouterClient, validate_url},
-    usage::parse_usage,
+    usage::UsageSample,
 };
 use serde_json::{Value, json};
 use std::{
@@ -17,6 +17,26 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+fn parse_usage(body: &Value) -> UsageSample {
+    serde_json::from_slice(&serde_json::to_vec(body).unwrap()).unwrap()
+}
+
+#[test]
+fn large_unused_stats_and_invalid_pending_cannot_hide_valid_codex_usage() {
+    let sample = parse_usage(&json!({
+        "byProvider":{"codex":{"requests":41,"promptTokens":11,"completionTokens":7},"irrelevant":{"requests":"bad"}},
+        "totalPromptTokens": 123, "totalCompletionTokens": 456,
+        "pending":{"byAccount":{"a":{"m":u64::MAX,"n":1}}},
+        "byModel":{"unrelated":vec![17;12000]},
+        "last10Minutes":[null,{},[],{}, {}, {}, {}, {}, {"requests": 8}, {}]
+    }));
+    assert_eq!(sample.codex_requests, Some(41));
+    assert_eq!(sample.codex_tokens, Some(18));
+    assert_eq!(sample.tokens, Some(579));
+    assert_eq!(sample.rpm, Some(8));
+    assert_eq!(sample.pending, None);
+}
 
 #[test]
 fn usage_distinguishes_zero_from_unavailable() {
@@ -28,6 +48,20 @@ fn usage_distinguishes_zero_from_unavailable() {
     }));
     assert_eq!(sample.tokens, Some(22));
     assert_eq!(sample.codex_requests, Some(128));
+    assert_eq!(sample.codex_tokens, None);
+    for (prompt, completion, expected) in [
+        (json!(0), json!(0), Some(0)),
+        (json!(u64::MAX), json!(1), None),
+        (json!(4), json!("2"), None),
+    ] {
+        assert_eq!(
+            parse_usage(&json!({"byProvider": {"codex": {
+                "promptTokens": prompt, "completionTokens": completion,
+            }}}))
+            .codex_tokens,
+            expected,
+        );
+    }
     assert_eq!(sample.rpm, Some(0));
     assert_eq!(
         sample.pending,
@@ -84,6 +118,11 @@ async fn complete_inventory_authorizes_only_codex_and_mutation_is_not_retried() 
         }))
         .route("/api/usage/a", get(|| async { Json(json!({"quotas": {"session": {"total": 100, "remaining": 0, "resetAt": "2026-12-22T00:00:00.250Z"}, "weekly": {"total": 100, "remaining": 99}}})) }))
         .route("/api/usage/b", get(|State((_, mode)): State<(Arc<AtomicUsize>, Arc<AtomicUsize>)>| async move {
+            match mode.load(Ordering::Relaxed) {
+                4 => return (StatusCode::OK, Json(json!({"quotas":{"session":{"total":200,"used":50,"resetAt":1700000000000_i64},"weekly":{"remaining":0}}}))),
+                5 => return (StatusCode::OK, Json(json!({"message":"temporarily unavailable","quotas":{"session":{"total":100,"remaining":0}}}))),
+                _ => {}
+            }
             let status = match mode.load(Ordering::Relaxed) {
                 2 => StatusCode::TOO_MANY_REQUESTS,
                 3 => StatusCode::SERVICE_UNAVAILABLE,
@@ -122,6 +161,17 @@ async fn complete_inventory_authorizes_only_codex_and_mutation_is_not_retried() 
     ));
     broken.store(3, Ordering::Relaxed);
     assert!(matches!(client.quota("b").await, Quota::Unknown));
+    broken.store(4, Ordering::Relaxed);
+    assert_eq!(
+        client.quota("b").await,
+        Quota::Known {
+            percent: 75.0,
+            reset_at: Some(1700000000)
+        }
+    );
+    broken.store(5, Ordering::Relaxed);
+    assert_eq!(client.quota("b").await, Quota::Unknown);
+    broken.store(0, Ordering::Relaxed);
     assert!(client.set_active("other-provider", true).await.is_err());
     assert!(client.set_active("b", true).await.is_err());
     assert_eq!(puts.load(Ordering::Relaxed), 1);

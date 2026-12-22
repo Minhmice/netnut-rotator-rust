@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+
+const { chromium } = createRequire(new URL('../../proxy-checker/package.json', import.meta.url))('playwright');
+const asset = name => readFileSync(new URL(`../src/panel/${name}`, import.meta.url), 'utf8');
+const html = `<!doctype html><style>${asset('style.css')}</style>${asset('filters.svg')}
+  <div id="unit"><div class="shell"><section class="app"></section></div></div>
+  <script>window.sent = []; window.ipc = { postMessage: message => sent.push(message) };</script>
+  <script>${['views.js', 'motion.js', 'controller.js'].map(asset).join('\n')}</script>`;
+const config = { enabled: true, auto: true, min_slots: 3, max_slots: 8, target: 4,
+  rpm_per_slot: 10, interval: 180, standby_interval: 1800, autostart: false };
+const snapshot = { connected: true, observed: true, reason: '', tokens: 1000, rpm: 4,
+  activity: { samples: [], changes: [] }, accounts: [{ id: 1, active: true, percent: 90 }], config };
+
+test('desktop panel', { timeout: 15000 }, async t => {
+  const browser = await chromium.launch({ timeout: 5000 });
+  t.after(() => browser.close());
+  let page;
+  const push = (data = snapshot) => page.evaluate(s => receive(s, false, true), data);
+  t.beforeEach(async () => {
+    page = await browser.newPage({ offline: true, reducedMotion: 'reduce', viewport: { width: 408, height: 610 } });
+    page.setDefaultTimeout(2000);
+    await page.setContent(html);
+    await push();
+  });
+  t.afterEach(() => page.close());
+
+  await t.test('refresh keeps the exact control, not another shortcut to the same page', async () => {
+    for (const selector of ['nav [data-go=page1]', 'nav [data-go=page2]', '.bottom [data-go=settings]']) {
+      await page.focus(selector);
+      await push();
+      assert.equal(await page.locator(`${selector}:focus`).count(), 1, selector);
+    }
+  });
+
+  await t.test('focus returns to the current group when its focused account leaves', async () => {
+    await page.click('nav [data-go=page1]');
+    await page.click('summary');
+    await push();
+    assert.equal(await page.locator('details[open] summary:focus').count(), 1);
+    await push({ ...snapshot, accounts: [{ id: 1, active: false, ready: true, percent: 90 }] });
+    assert.equal(await page.locator('[data-go=group0]:focus').count(), 1);
+  });
+
+  await t.test('non-preset values remain visible until a new setting is acknowledged', async () => {
+    await page.click('.chrome [data-go=settings]');
+    await push({ ...snapshot, config: { ...config, rpm_per_slot: 17, interval: 45, standby_interval: 7200 } });
+    const values = () => page.locator('select').evaluateAll(nodes => nodes.map(n => n.value));
+    assert.deepEqual(await values(), ['1', '3', '8', '17', '45', '7200']);
+    await page.selectOption('[name=interval]', '180');
+    assert.equal(await page.evaluate(() => sent.at(-1)), 'interval:180');
+    assert.equal(await page.inputValue('[name=interval]'), '45');
+    await push();
+    assert.equal(await page.inputValue('[name=interval]'), '180');
+  });
+
+  await t.test('reduced motion cancels the range highlight without masking 1h', async () => {
+    await page.click('nav [data-go=page2]');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.waitForFunction(() => !matchMedia('(prefers-reduced-motion: reduce)').matches);
+    await page.click('[data-go=range1]');
+    await page.locator('.views > i').evaluate(el => el.getAnimations()[0].pause());
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.locator('.views > i').waitFor({ state: 'detached' });
+    assert.equal(await page.getAttribute('[data-go=range1]', 'aria-pressed'), 'true');
+  });
+});

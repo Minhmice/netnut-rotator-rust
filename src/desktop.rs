@@ -10,18 +10,20 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tao::{
-    event::{Event, StartCause},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     platform::run_return::EventLoopExtRunReturn,
 };
 use tray_icon::{
-    TrayIconBuilder,
+    MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
 };
 const TITLE: &str = "Netnut Rotator";
-enum Update {
+pub(crate) enum Update {
     Action(MenuEvent),
-    State(Status),
+    State(Box<Status>),
+    Toggle(tray_icon::Rect),
+    Panel(tao::window::WindowId, String),
 }
 fn metric(v: Option<u64>) -> String {
     match v {
@@ -40,7 +42,7 @@ fn summary(s: &Status) -> String {
     format!(
         "{active}/{} Codex   ·   {} tokens   ·   {} RPM{}",
         s.desired,
-        metric(s.tokens),
+        metric(s.codex_tokens),
         s.codex_rpm.map_or("—".into(), |n| n.to_string()),
         if s.stale { " (stale)" } else { "" }
     )
@@ -120,7 +122,11 @@ fn quota_rows(s: &Status, now: u64) -> impl Iterator<Item = String> + '_ {
             .iter()
             .find(|(account, _)| account == id)
             .map_or(Quota::Unknown, |(_, quota)| *quota);
-        quota_label(i + 1, quota, now)
+        let mut label = quota_label(i + 1, quota, now);
+        if !s.observed {
+            label.push_str(" (stale)");
+        }
+        label
     })
 }
 
@@ -215,7 +221,8 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
     let builder = TrayIconBuilder::new()
         .with_tooltip(TITLE)
         .with_menu(Box::new(menu))
-        .with_menu_on_left_click(true);
+        .with_menu_on_left_click(false)
+        .with_menu_on_right_click(true);
     #[cfg(target_os = "macos")]
     let builder = builder.with_icon_templated(icon);
     #[cfg(not(target_os = "macos"))]
@@ -227,6 +234,22 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
         let _ = proxy.send_event(Update::Action(event));
     })));
     let proxy = events.create_proxy();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            rect,
+            ..
+        } = event
+        {
+            let _ = proxy.send_event(Update::Toggle(rect));
+        }
+    }));
+    let panel_proxy = events.create_proxy();
+    let proxy = events.create_proxy();
+    let mut panel: Option<crate::panel::Panel> = None;
+    let mut compact = false;
+    let mut dismissed = None::<std::time::Instant>;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let executor = tokio::runtime::Builder::new_current_thread()
@@ -236,13 +259,14 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
         executor.block_on(async move {
             tokio::select! {
                 _ = shutdown => (),
-                _ = runtime.run(rx, |s| { let _ = proxy.send_event(Update::State(s.clone())); }) => (),
+                _ = runtime.run(rx, |s| { let _ = proxy.send_event(Update::State(Box::new(s.clone()))); }) => (),
             }
         })
     })?;
     let mut current = Status::default();
+    let mut initialized = false;
     let mut failure = None;
-    events.run_return(|event, _, flow| {
+    events.run_return(|event, target_loop, flow| {
         *flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
@@ -253,16 +277,58 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
+            Event::UserEvent(Update::Toggle(rect)) => {
+                if panel.take().is_some() || dismissed.is_some_and(|at| at.elapsed().as_millis() < 180) {return;}
+                match crate::panel::Panel::open(target_loop, panel_proxy.clone(), rect, compact) {
+                    Ok(window) => panel = Some(window),
+                    Err(error) => {message(&format!("Cannot open control center: {error}. Right-click the icon for the native menu.")).show();}
+                }
+            }
+            Event::WindowEvent { window_id, event:WindowEvent::CloseRequested, .. } if panel.as_ref().is_some_and(|p| p.id()==window_id) => panel=None,
+            #[cfg(target_os="macos")]
+            Event::WindowEvent { window_id, event:WindowEvent::Focused(false), .. } if panel.as_ref().is_some_and(|p| p.id()==window_id && p.visible()) => {
+                dismissed=Some(std::time::Instant::now());
+                panel=None;
+            }
+            Event::UserEvent(Update::Panel(id, request)) => {
+                let Some(p) = panel.as_mut().filter(|p| p.id()==id) else {return;};
+                match request.as_str() {
+                    "ready" => p.show(&current, compact),
+                    "blur" | "close" => {
+                        if request=="blur" { dismissed=Some(std::time::Instant::now()); }
+                        panel=None;
+                    }
+                    "compact" | "expand" => {
+                        compact = request=="compact";
+                        p.resize(compact);
+                    }
+                    _ => {
+                        if let Some(action) = crate::panel::menu_action(&request) {
+                            let _ = panel_proxy.send_event(Update::Action(MenuEvent { id: action.into() }));
+                        }
+                    }
+                }
+            }
             Event::UserEvent(Update::State(s)) => {
-                let label = summary(&s);
-                stats.set_text(&label);
-                if let Some(tray) = &tray {
-                    let _ = tray.set_tooltip(Some(format!("{TITLE} · {label}")));
-                    #[cfg(target_os = "macos")]
-                    tray.set_title(Some(&label));
+                let s = *s;
+                if let Some(p)=&mut panel {p.update(&s);}
+                if !initialized || current.observed != s.observed || current.active.len() != s.active.len()
+                    || current.desired != s.desired || current.codex_tokens != s.codex_tokens
+                    || current.config.auto != s.config.auto || current.config.max_slots != s.config.max_slots || current.config.target != s.config.target
+                    || current.codex_rpm != s.codex_rpm || current.stale != s.stale
+                {
+                    let label = summary(&s);
+                    stats.set_text(&label);
+                    if let Some(tray) = &tray {
+                        let _ = tray.set_tooltip(Some(format!("{TITLE} · {label}")));
+                        #[cfg(target_os = "macos")]
+                        tray.set_title(Some(if s.observed {format!("{}/{}",s.active.len(),if s.config.auto { s.config.max_slots } else { s.config.target })} else {"—".into()}));
+                    }
                 }
                 let now = unix_now();
-                quotas.set_text(if s.observed {format!("Session quota   ·   {} active",s.active.len())}else{"Session quota   ·   unavailable".into()});
+                if !initialized || current.observed != s.observed || current.active.len() != s.active.len() {
+                    quotas.set_text(if s.observed {format!("Session quota   ·   {} active",s.active.len())}else{"Session quota   ·   unavailable".into()});
+                }
                 quota_details.set_text(s.updated_at.map_or_else(
                     || "Quota not checked yet".into(),
                     |t| format!("Last quota check · {} ago", duration(now.saturating_sub(t))),
@@ -280,6 +346,11 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
                         account_rows.push(row);
                     }
                 }
+                if initialized && current.config == s.config && current.connected == s.connected {
+                    current = s;
+                    return;
+                }
+                initialized = true;
                 let cfg = &s.config;
                 rotation.set_checked(cfg.enabled);
                 rotation.set_enabled(s.connected || cfg.enabled);
@@ -392,7 +463,8 @@ mod tests {
     use super::*;
     #[test]
     fn account_label_anonymizes_and_distinguishes_unknown_from_empty() {
-        let s = Status {
+        let mut s = Status {
+            observed: true,
             active: vec!["missing-id".into(), "active-id".into()],
             quotas: vec![
                 ("standby-id".into(), Quota::Unknown),
@@ -413,6 +485,8 @@ mod tests {
                 "Account 2 · ░░░░░░░░░░ 0.0% left · Resets in 1 h",
             ]
         );
+        s.observed = false;
+        assert!(quota_rows(&s, 100).nth(1).unwrap().contains("stale"));
     }
 
     #[test]
