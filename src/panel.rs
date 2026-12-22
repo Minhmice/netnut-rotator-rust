@@ -217,8 +217,13 @@ impl Panel {
             .view
             .evaluate_script(&format!("receive({data},{compact},{})", cfg!(windows)));
         self.window.set_visible(true);
-        self.window.set_focus();
-        let _ = self.view.focus();
+        self.focus();
+    }
+    pub fn focus(&self) {
+        if self.ready {
+            self.window.set_focus();
+            let _ = self.view.focus();
+        }
     }
     pub fn update(&mut self, status: &Status) {
         if self.ready {

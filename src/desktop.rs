@@ -23,6 +23,7 @@ pub(crate) enum Update {
     Action(MenuEvent),
     State(Box<Status>),
     Toggle(tray_icon::Rect),
+    Show,
     Panel(tao::window::WindowId, String),
 }
 fn metric(v: Option<u64>) -> String {
@@ -133,7 +134,11 @@ fn quota_rows(s: &Status, now: u64) -> impl Iterator<Item = String> + '_ {
 fn message(text: &str) -> MessageDialog {
     MessageDialog::new().set_title(TITLE).set_description(text)
 }
-pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
+pub fn run(
+    runtime: Runtime,
+    background: bool,
+    #[cfg(windows)] activation: crate::activation::Activation,
+) -> Result<(), Box<dyn Error>> {
     let mut events = EventLoopBuilder::<Update>::with_user_event().build();
     #[cfg(target_os = "macos")]
     {
@@ -144,7 +149,16 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
     let startup = auto_launch::AutoLaunchBuilder::new()
         .set_app_name(TITLE)
         .set_app_path(exe.to_str().ok_or("Invalid application path")?)
+        .set_args(&["--background"])
+        .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
         .build()?;
+    let login_enabled = startup.is_enabled().unwrap_or(false);
+    // Upgrade the old sign-in command without enabling a disabled login item.
+    if login_enabled && !background && env::var_os("NETNUT_DATA_DIR").is_none() {
+        if let Err(error) = startup.enable() {
+            message(&format!("Cannot update sign-in command: {error}")).show();
+        }
+    }
     let icon = if cfg!(target_os = "macos") {
         include_bytes!("../icons/tray.png").as_slice()
     } else {
@@ -199,13 +213,7 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
         ],
     )?;
     let cadence = Submenu::with_items("Quota polling", true, &[&interval.menu, &standby.menu])?;
-    let login = CheckMenuItem::with_id(
-        "login",
-        "Open at sign-in",
-        true,
-        startup.is_enabled().unwrap_or(false),
-        None,
-    );
+    let login = CheckMenuItem::with_id("login", "Open at sign-in", true, login_enabled, None);
     let menu = Menu::with_items(&[
         &stats,
         &quotas,
@@ -246,6 +254,8 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
         }
     }));
     let panel_proxy = events.create_proxy();
+    #[cfg(windows)]
+    activation.listen(panel_proxy.clone())?;
     let proxy = events.create_proxy();
     let mut panel: Option<crate::panel::Panel> = None;
     let mut compact = false;
@@ -272,13 +282,33 @@ pub fn run(runtime: Runtime) -> Result<(), Box<dyn Error>> {
             Event::NewEvents(StartCause::Init) => {
                 if let Some(builder) = builder.take() {
                     match builder.build() {
-                        Ok(icon) => tray = Some(icon),
+                        Ok(icon) => {
+                            tray = Some(icon);
+                            if !background { let _ = panel_proxy.send_event(Update::Show); }
+                        }
                         Err(error) => { failure = Some(error); *flow = ControlFlow::Exit; }
                     }
                 }
             }
-            Event::UserEvent(Update::Toggle(rect)) => {
-                if panel.take().is_some() || dismissed.is_some_and(|at| at.elapsed().as_millis() < 180) {return;}
+            Event::Reopen { .. } | Event::UserEvent(Update::Show) | Event::UserEvent(Update::Toggle(_)) => {
+                let rect = if let Event::UserEvent(Update::Toggle(rect)) = event {
+                    if panel.take().is_some() || dismissed.is_some_and(|at| at.elapsed().as_millis() < 180) {return;}
+                    rect
+                } else {
+                    if let Some(p) = &panel {
+                        p.focus();
+                        return;
+                    }
+                    tray.as_ref().and_then(|icon| icon.rect()).unwrap_or_else(|| {
+                        let mut rect = tray_icon::Rect::default();
+                        if let Some(m) = target_loop.primary_monitor() {
+                            rect.position = m.position().cast();
+                            rect.position.x += f64::from(m.size().width) - 1.;
+                            if cfg!(windows) { rect.position.y += f64::from(m.size().height) - 1.; }
+                        }
+                        rect
+                    })
+                };
                 match crate::panel::Panel::open(target_loop, panel_proxy.clone(), rect, compact) {
                     Ok(window) => panel = Some(window),
                     Err(error) => {message(&format!("Cannot open control center: {error}. Right-click the icon for the native menu.")).show();}
