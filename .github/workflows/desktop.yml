@@ -45,12 +45,60 @@ jobs:
           app="$mount/Netnut Rotator.app/Contents"
           binary=$(plutil -extract CFBundleExecutable raw "$app/Info.plist")
           test "$(lipo -archs "$app/MacOS/$binary")" = arm64
+          icon=$(plutil -extract CFBundleIconFile raw "$app/Info.plist")
+          cmp icons/icon.icns "$app/Resources/$icon"
       - name: Verify Windows x64 app and installer
         if: runner.os == 'Windows'
         run: |
-          $app = [IO.File]::ReadAllBytes('target/release/netnut-rotator-rust.exe')
+          $exe = (Resolve-Path 'target/release/netnut-rotator-rust.exe').Path
+          $app = [IO.File]::ReadAllBytes($exe)
           $pe = [BitConverter]::ToInt32($app, 0x3c)
           if ([BitConverter]::ToUInt16($app, $pe + 4) -ne 0x8664) { throw 'Expected AMD64' }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class AppIcon {
+              [DllImport("kernel32", CharSet = CharSet.Unicode)]
+              private static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
+              [DllImport("kernel32", CharSet = CharSet.Unicode)]
+              private static extern IntPtr FindResource(IntPtr module, IntPtr id, IntPtr type);
+              [DllImport("kernel32")] private static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+              [DllImport("kernel32")] private static extern IntPtr LockResource(IntPtr resource);
+              [DllImport("kernel32")] private static extern int SizeofResource(IntPtr module, IntPtr resource);
+              [DllImport("kernel32")] private static extern bool FreeLibrary(IntPtr module);
+
+              private static byte[] Read(IntPtr module, int type, int id) {
+                  IntPtr resource = FindResource(module, (IntPtr)id, (IntPtr)type);
+                  if (resource == IntPtr.Zero) throw new Exception($"Missing PE resource {type}/{id}");
+                  var bytes = new byte[SizeofResource(module, resource)];
+                  Marshal.Copy(LockResource(LoadResource(module, resource)), bytes, 0, bytes.Length);
+                  return bytes;
+              }
+
+              public static void Verify(string exe, byte[] ico) {
+                  IntPtr module = LoadLibraryEx(exe, IntPtr.Zero, 2); // LOAD_LIBRARY_AS_DATAFILE
+                  if (module == IntPtr.Zero) throw new Exception("Cannot open EXE resources");
+                  try {
+                      byte[] group = Read(module, 14, 1); // RT_GROUP_ICON, app icon ID
+                      int count = BitConverter.ToUInt16(ico, 4);
+                      if (count == 0 || BitConverter.ToUInt16(group, 4) != count)
+                          throw new Exception("Wrong number of embedded icon frames");
+                      for (int i = 0; i < count; i++) {
+                          int entry = 6 + 16 * i;
+                          int size = BitConverter.ToInt32(ico, entry + 8);
+                          int offset = BitConverter.ToInt32(ico, entry + 12);
+                          int id = BitConverter.ToUInt16(group, 6 + 14 * i + 12);
+                          if (!Read(module, 3, id).AsSpan().SequenceEqual(ico.AsSpan(offset, size)))
+                              throw new Exception($"Embedded icon frame {i} does not match icons/icon.ico");
+                      }
+                  } finally {
+                      FreeLibrary(module);
+                  }
+              }
+          }
+          '@
+          [AppIcon]::Verify($exe, [IO.File]::ReadAllBytes((Resolve-Path 'icons/icon.ico').Path))
           Move-Item target/release/bundle/nsis/*.exe '${{ matrix.installer }}'
       - name: Generate SHA-256 checksum
         shell: bash

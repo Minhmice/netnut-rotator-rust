@@ -214,6 +214,18 @@ impl Panel {
                 .with_skip_taskbar(true)
                 .with_undecorated_shadow(true)
         };
+        #[cfg(all(windows, target_env = "msvc"))]
+        let builder = {
+            use tao::{
+                platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+                window::Icon,
+            };
+            // Resource ID declared by build.rs.
+            let icon = Icon::from_resource(1, None)?;
+            builder
+                .with_window_icon(Some(icon.clone()))
+                .with_taskbar_icon(Some(icon))
+        };
         let window = builder.build(events)?;
         let id = window.id();
         let mut context = WebContext::new(Some(data.join("WebView")));
