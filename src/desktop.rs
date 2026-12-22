@@ -334,6 +334,11 @@ pub fn run(
                     "ready" => p.show(&current, compact),
                     "drag" => p.drag(),
                     "pin" => p.toggle_pin(),
+                    key if key.starts_with("on:") || key.starts_with("off:") => {
+                        if let Some(account) = key.split_once(':').and_then(|(_,n)|n.parse().ok()).and_then(|n|p.account(n)) {
+                            let _ = tx.send(Command::Account(account,key.starts_with("on:")));
+                        }
+                    }
                     "blur" if !p.dismiss_on_blur() => return,
                     "blur" | "close" => {
                         if request=="blur" { dismissed=Some(std::time::Instant::now()); }

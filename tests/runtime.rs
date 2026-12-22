@@ -147,6 +147,37 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn manual_off_survives_lost_reply_and_restart_until_explicit_enable() {
+    let f = Fixture::start(&[("a", true, 99), ("b", true, 70), ("c", false, 65)], 2).await;
+    let client = f.client();
+    f.state.lock().unwrap().fail_after_disable = true;
+    let toggle = netnut_rotator_rust::engine::manual_account;
+    toggle(&client, &f.journal(), &f.config, "a", false)
+        .await
+        .unwrap();
+    let journal = f.journal();
+    let obs = Pool::default()
+        .run_cycle(&client, &journal, &f.config, None)
+        .await
+        .unwrap();
+    assert_eq!(obs.active, ["b", "c"]);
+    assert!(
+        toggle(&client, &journal, &f.config, "a", true)
+            .await
+            .is_err()
+    );
+    assert!(journal.disabled(&f.config.url).unwrap().contains("a"));
+    toggle(&client, &journal, &f.config, "c", false)
+        .await
+        .unwrap();
+    toggle(&client, &journal, &f.config, "a", true)
+        .await
+        .unwrap();
+    assert!(!f.journal().disabled(&f.config.url).unwrap().contains("a"));
+    assert!(f.state.lock().unwrap().accounts[0].1);
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.server.abort();

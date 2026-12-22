@@ -27,6 +27,19 @@ test('desktop panel', { timeout: 15000 }, async t => {
   });
   t.afterEach(() => page.close());
 
+  await t.test('account switch requests explicit state and waits for router confirmation', async () => {
+    await page.click('nav [data-go="page1"]');
+    const toggle = page.getByRole('switch');
+    await toggle.click();
+    assert.equal(await page.evaluate(() => sent.at(-1)), 'off:1');
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    assert.ok(await toggle.isDisabled());
+    await push({ ...snapshot, accounts: [{ id: 1, active: false, blocked: true, percent: 90 }] });
+    await page.click('[data-go="group2"]');
+    await toggle.click();
+    assert.equal(await page.evaluate(() => sent.at(-1)), 'on:1');
+  });
+
   await t.test('refresh keeps the exact control, not another shortcut to the same page', async () => {
     for (const selector of ['nav [data-go=page1]', 'nav [data-go=page2]', '.bottom [data-go=settings]']) {
       await page.focus(selector);

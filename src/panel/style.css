@@ -391,6 +391,23 @@ nav button[aria-current="page"] {
   scrollbar-width: thin;
   margin-top: 6px;
 }
+.accountRow { display:flex; align-items:flex-start; gap:8px; }
+.accountRow details { flex:1; min-width:0; }
+.accountRow .accountSwitch {
+  order:1; width:34px; height:44px; margin-top:6px; flex:none;
+  display:grid; place-items:center; position:relative;
+}
+.accountSwitch::before {
+  content:""; width:34px; height:18px; border-radius:10px;
+  background:radial-gradient(#ffffff40 1px, transparent 1px) 0 0/3px 3px, #34373c;
+}
+.accountSwitch::after {
+  content:""; position:absolute; left:3px; width:12px; height:12px;
+  border-radius:50%; background:var(--paper);
+}
+.accountSwitch[aria-checked=true]::before { background-color:var(--fire); }
+.accountSwitch[aria-checked=true]::after { left:19px; }
+.accountSwitch:disabled { opacity:.55; cursor:wait; }
 .roster details {
   border-bottom: 1px solid var(--hair);
 }

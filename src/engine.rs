@@ -138,6 +138,51 @@ async fn idle(client: &RouterClient, id: &str) -> Result<bool, CycleError> {
         .is_some_and(|counts| counts.get(id).copied().unwrap_or(0) == 0))
 }
 
+pub async fn manual_account(
+    client: &RouterClient,
+    journal: &Journal,
+    cfg: &Config,
+    id: &str,
+    on: bool,
+) -> Result<(), &'static str> {
+    let storage = "Cannot save account preference";
+    let offline = "Cannot verify account · refresh before retrying";
+    if journal.intent().map_err(|_| storage)?.is_some() {
+        return Err("Rotation in progress · retry shortly");
+    }
+    let accounts = client.inventory().await.map_err(|_| offline)?;
+    let active = state(&accounts, id).ok_or("Account no longer available")?;
+    if on && !active {
+        let limit = if cfg.auto { cfg.max_slots } else { cfg.target };
+        if accounts.iter().filter(|a| a.active).count() >= usize::from(limit) {
+            return Err("Slot limit reached · turn another account off first");
+        }
+        if !eligible(client.quota(id).await) {
+            return Err("Verified session quota above 20% required");
+        }
+    }
+    if !on {
+        if active && !idle(client, id).await.map_err(|_| offline)? {
+            return Err("Account busy or pending requests unknown");
+        }
+        journal.block(&cfg.url, id, true).map_err(|_| storage)?;
+    }
+    if active != on {
+        // A lost response can follow a successful write. Trust inventory, never replay blindly.
+        let _ = client.set_active(id, on).await;
+        let after = client.inventory().await.map_err(|_| offline)?;
+        if state(&after, id) != Some(on) {
+            return Err("9Router did not confirm the change");
+        }
+    }
+    if on {
+        journal.block(&cfg.url, id, false).map_err(|_| storage)?;
+    } else {
+        journal.clear_threshold(id).map_err(|_| storage)?;
+    }
+    Ok(())
+}
+
 async fn reconcile(
     client: &RouterClient,
     journal: &Journal,
@@ -426,6 +471,7 @@ impl Pool {
         retirement: Option<&[String]>,
     ) -> Result<Observation, CycleError> {
         let mut accounts = client.inventory().await?;
+        let disabled = journal.disabled(&cfg.url)?;
         let active_count = accounts.iter().filter(|a| a.active).count();
         // A held target can exceed a newly lowered cap during the downscale window.
         // It authorizes neither refilling lost slots nor retiring accounts early.
@@ -565,6 +611,9 @@ impl Pool {
                 return Ok(obs);
             }
             for a in accounts.iter_mut().filter(|a| !a.active) {
+                if disabled.contains(&a.id) {
+                    continue;
+                }
                 if let Some(sample) = self.standby[&a.id] {
                     a.quota = sample.quota;
                 }

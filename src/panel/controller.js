@@ -174,6 +174,12 @@ function receive(next, initialCompact, windows, initialPin = false) {
 }
 
 function move(k) {
+  if (/^(on|off):\d+$/.test(k)) {
+    for (const button of $all('.accountSwitch')) button.disabled = true;
+    $('.surface [role="status"]').textContent = 'Updating account…';
+    send(k);
+    return;
+  }
   if (k === "close" || k === "pin") {
     send(k);
     return;

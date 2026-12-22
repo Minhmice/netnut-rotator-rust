@@ -70,6 +70,9 @@ pub struct Status {
     pub tokens: Option<u64>,
     pub codex_tokens: Option<u64>,
     pub accounts: Arc<[AccountView]>,
+    pub blocked: Arc<std::collections::HashSet<String>>,
+    pub account_notice: &'static str,
+    pub switching: bool,
     pub pending: Option<u64>,
     pub activity: Arc<Activity>,
     pub history_error: bool,
@@ -95,6 +98,7 @@ pub enum Command {
     Maximum(u8),
     Rpm(u64),
     StandbyInterval(u64),
+    Account(String, bool),
 }
 
 enum NextCheck {
@@ -239,6 +243,14 @@ impl Runtime {
     }
 
     fn update_accounts(&mut self) {
+        match self.journal.disabled(&self.status.config.url) {
+            Ok(ids) => self.status.blocked = Arc::new(ids),
+            Err(_) => {
+                self.status.observed = false;
+                self.status.account_notice = "Cannot read account preferences";
+                return;
+            }
+        }
         let accounts = self.pool.account_views(self.status.config.standby_interval);
         self.status.accounts = accounts.into();
         self.update_pending();
@@ -409,6 +421,22 @@ impl Runtime {
             tokio::select! {biased;
                 action=commands.recv()=>{
                     let Some(action)=action else {break};
+                    if let Command::Account(id,on)=action {
+                        self.status.switching=true;
+                        self.status.account_notice="Updating account…";
+                        publish(&self.status);
+                        let result = match &self.client {
+                            Some(client) if self.status.observed && !self.status.stale => crate::engine::manual_account(client,&self.journal,&self.status.config,&id,on).await,
+                            _=> Err("Refresh accounts before changing them"),
+                        };
+                        self.status.switching=false;
+                        self.status.account_notice=match result {Ok(()) if on=>"Account enabled", Ok(())=>"Off until you enable it · Waiting",Err(e)=>e};
+                        self.status.checking=connected;
+                        check=Instant::now();
+                        publish(&self.status);
+                        continue;
+                    }
+                    self.status.account_notice="";
                     let refresh=matches!(action,Command::Refresh|Command::Rotation(_)|Command::Target(..)|Command::Auto(_));
                     let reschedule=matches!(action,Command::Interval(_));
                     let scan=matches!(action,Command::StandbyInterval(_));

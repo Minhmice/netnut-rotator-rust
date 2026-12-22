@@ -43,7 +43,7 @@ const panelFreshness = () =>
       ? "Last known data"
       : "";
 const panelGroup = (a) =>
-  a.active ? 0 : a.fault || !Number.isFinite(a.percent) ? 3 : a.ready ? 1 : 2;
+  a.active ? 0 : a.blocked ? 2 : a.fault || !Number.isFinite(a.percent) ? 3 : a.ready ? 1 : 2;
 
 function groups() {
   const pools = [[], [], [], []];
@@ -321,7 +321,9 @@ function roster() {
         a.checked_at == null
           ? "Last check unavailable"
           : `Last checked ${panelAge(Math.max(0, now - a.checked_at))} ago`;
-      return `<details data-id="${a.id}"${focusAccount === a.id ? " open" : ""}><summary>${panelRing(a.id, v)}<div><b>Account ${pad(a.id)}</b><small>${t === panelDash ? "Reset time unavailable" : t === "Due" ? "Reset due" : `Resets in ${t}`}</small></div><strong class="${panelLow(v) ? "warn" : ""}">${panelPct(v)}</strong>${icon("next", 14)}</summary><p>${a.fault ? "Last quota check failed" : descriptions[selected]}${threshold}<br>${checked}</p></details>`;
+      const busy = state.switching || state.checking || !state.observed || !state.connected || state.stale;
+      const control = `<button class="accountSwitch" role="switch" aria-label="Account ${pad(a.id)}" aria-checked="${a.active}" data-go="${a.active ? 'off' : 'on'}:${a.id}" ${busy ? 'disabled' : ''}></button>`;
+      return `<div class="accountRow">${control}<details data-id="${a.id}"${focusAccount === a.id ? " open" : ""}><summary>${panelRing(a.id, v)}<div><b>Account ${pad(a.id)}</b><small>${a.blocked ? (a.active ? "Off not confirmed" : "Off · manual") : t === panelDash ? "Reset time unavailable" : t === "Due" ? "Reset due" : `Resets in ${t}`}</small></div><strong class="${panelLow(v) ? "warn" : ""}">${panelPct(v)}</strong>${icon("next", 14)}</summary><p>${a.blocked ? "Excluded from automatic rotation" : a.fault ? "Last quota check failed" : descriptions[selected]}${threshold}<br>${checked}</p></details></div>`;
     })
     .join("");
   const freshness = panelFreshness();
@@ -331,7 +333,7 @@ function roster() {
     ),
     selected,
     "group",
-  )}<div class="roster">${rows || panelEmpty(state.observed ? `No ${panelGroupNames[selected].toLowerCase()} accounts` : "Account data unavailable")}</div>${panelEmpty(freshness || hints[selected])}</div>`;
+  )}<div class="roster">${rows || panelEmpty(state.observed ? `No ${panelGroupNames[selected].toLowerCase()} accounts` : "Account data unavailable")}</div><div role="status">${panelEmpty(state.notice || freshness || hints[selected])}</div></div>`;
 }
 
 function pulse() {

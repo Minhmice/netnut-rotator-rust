@@ -70,7 +70,8 @@ impl Journal {
             tx.execute_batch("ALTER TABLE settings RENAME TO legacy_settings;")?;
         }
         tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS settings (
+            "CREATE TABLE IF NOT EXISTS manual_off (url TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(url,id));
+             CREATE TABLE IF NOT EXISTS settings (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 url TEXT NOT NULL, enabled INTEGER NOT NULL,
                 interval INTEGER NOT NULL CHECK (interval BETWEEN 15 AND 3600),
@@ -133,6 +134,25 @@ impl Journal {
         )?;
         tx.commit()?;
         Ok(Self(db))
+    }
+
+    pub fn disabled(&self, url: &str) -> Result<std::collections::HashSet<String>> {
+        self.0
+            .prepare("SELECT id FROM manual_off WHERE url=?1")?
+            .query_map([url], |row| row.get(0))?
+            .collect()
+    }
+
+    pub(crate) fn block(&self, url: &str, id: &str, blocked: bool) -> Result<()> {
+        self.0.execute(
+            if blocked {
+                "INSERT OR IGNORE INTO manual_off(url,id) VALUES(?1,?2)"
+            } else {
+                "DELETE FROM manual_off WHERE url=?1 AND id=?2"
+            },
+            [url, id],
+        )?;
+        Ok(())
     }
 
     pub fn config(&self) -> Result<Config> {

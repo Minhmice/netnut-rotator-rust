@@ -65,10 +65,11 @@ impl Labels {
                 Quota::Known { percent, reset_at } if (0.0..=100.0).contains(&percent) => (Some((percent * 10.0).round()/10.0), reset_at),
                 _ => (None,None),
             };
-            json!({"id":id,"active":a.active,"ready":s.observed && a.ready,"threshold":a.threshold,
+            json!({"id":id,"active":a.active,"blocked":s.blocked.contains(&a.id),"ready":!s.blocked.contains(&a.id) && s.observed && a.ready,"threshold":a.threshold,
                 "checked_at":a.checked_at,"percent":percent,"reset_at":reset_at,"fault":a.quota == Quota::AccountFault})
         }).collect();
         json!({"accounts":accounts,"connected":s.connected,"observed":s.observed,"stale":s.stale,
+            "switching":s.switching,"notice":s.account_notice,
             "tokens":s.codex_tokens,"rpm":s.codex_rpm,"pending":s.pending,"desired":s.desired,
             "activity":s.activity.as_ref(),"history_error":s.history_error,"reason":s.reason,"checking":s.checking,
             "updated_at":s.updated_at,"config":{"enabled":cfg.enabled,"auto":cfg.auto,"target":cfg.target,
@@ -254,6 +255,13 @@ impl Panel {
     }
     pub fn id(&self) -> WindowId {
         self.window.id()
+    }
+    pub fn account(&self, number: usize) -> Option<String> {
+        self.labels
+            .numbers
+            .iter()
+            .find(|(_, n)| **n == number)
+            .map(|(id, _)| id.clone())
     }
     pub fn dismiss_on_blur(&self) -> bool {
         self.ready && !self.pinned

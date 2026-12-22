@@ -1,6 +1,6 @@
 [package]
 name = "netnut-rotator-rust"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.94.1"
 default-run = "netnut-rotator-rust"
