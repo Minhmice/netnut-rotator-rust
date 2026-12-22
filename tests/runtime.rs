@@ -178,6 +178,65 @@ async fn manual_off_survives_lost_reply_and_restart_until_explicit_enable() {
     assert!(f.state.lock().unwrap().accounts[0].1);
 }
 
+#[tokio::test]
+async fn priorities_drive_real_fill_and_history_survives_reopening() {
+    use netnut_rotator_rust::runtime::Command;
+    use tokio::sync::mpsc::unbounded_channel;
+    let f = Fixture::start(
+        &[
+            ("a", true, 80),
+            ("b", true, 90),
+            ("reserve", false, 99),
+            ("high", false, 52),
+        ],
+        2,
+    )
+    .await;
+    for restart in [false, true] {
+        let rt = f.runtime();
+        let (tx, rx) = unbounded_channel();
+        let (publish, mut updates) = unbounded_channel();
+        let exercise = async {
+            let first = loop {
+                let s: netnut_rotator_rust::runtime::Status = updates.recv().await.unwrap();
+                if s.observed {
+                    break s;
+                }
+            };
+            if restart {
+                assert_eq!(first.ranks.get("high"), Some(&1));
+                assert_eq!(first.mask, 13);
+                assert_eq!(first.timeline[0].account.as_deref(), Some("high"));
+            } else {
+                tx.send(Command::Priority("high".into(), 1)).unwrap();
+                tx.send(Command::Priority("reserve".into(), -1)).unwrap();
+                tx.send(Command::Alert(2, false)).unwrap();
+                tx.send(Command::Target(3, vec![])).unwrap();
+                loop {
+                    let s = updates.recv().await.unwrap();
+                    if s.active.len() != 3 {
+                        continue;
+                    }
+                    assert!(s.active.iter().any(|id| id == "high"));
+                    assert_eq!(s.timeline[0].reason, "Manual target");
+                    break;
+                }
+            }
+            drop(tx);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                rt.run(rx, |s| {
+                    let _ = publish.send(s.clone());
+                }),
+                exercise
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.server.abort();

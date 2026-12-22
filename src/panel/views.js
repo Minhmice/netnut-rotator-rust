@@ -133,10 +133,17 @@ const panelCount = (n) => (state.observed ? n : panelDash);
 const panelPending = () =>
   state.pending == null ? "Pending unavailable" : `${state.pending} pending`;
 
+function forecastLabel(a,now) {
+  if (!a.active || !a.eta || state.stale || !state.observed) return '';
+  const left = Math.ceil((a.eta - now) / 60);
+  if (left <= 0) return '';
+  return '~' + (left >= 60 ? Math.floor(left/60)+'h ' : '') + left%60 + 'm left';
+}
+const safeText = value => String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 function panelStat(a, now, short = false) {
   const v = panelQuota(a),
     t = panelReset(a.reset_at, now);
-  return `<button class="line" data-go="id${a.id}" aria-label="Account ${a.id}, ${v == null ? "quota unavailable" : `${v}% remaining`}, ${t === panelDash ? "reset time unavailable" : t === "Due" ? "reset due" : `reset in ${t}`}"><b>${short ? "A" : "Account "}${pad(a.id)}</b><span class="track">${v == null ? "" : `<i style="width:${v}%;background:${panelLow(v) ? "var(--amber)" : "#d8dbe2"}"></i>`}</span><span class="pct ${panelLow(v) ? "warn" : ""}">${panelPct(v)}</span><time>${t}</time></button>`;
+  return `<button class="line" data-go="id${a.id}" aria-label="Account ${a.id}, ${v == null ? "quota unavailable" : `${v}% remaining`}, ${t === panelDash ? "reset time unavailable" : t === "Due" ? "reset due" : `reset in ${t}`}"><b>${short ? "A" : "Account "}${pad(a.id)}</b><span class="track">${v == null ? "" : `<i style="width:${v}%;background:${panelLow(v) ? "var(--amber)" : "#d8dbe2"}"></i>`}</span><span class="pct ${panelLow(v) ? "warn" : ""}">${panelPct(v)}</span><time>${t}${!short && forecastLabel(a,now) ? `<small class="estimate">${forecastLabel(a,now)}</small>` : ""}</time></button>`;
 }
 
 function panelTicks(n, w, filled, slots = false) {
@@ -323,7 +330,7 @@ function roster() {
           : `Last checked ${panelAge(Math.max(0, now - a.checked_at))} ago`;
       const busy = state.switching || state.checking || !state.observed || !state.connected || state.stale;
       const control = `<button class="accountSwitch" role="switch" aria-label="Account ${pad(a.id)}" aria-checked="${a.active}" data-go="${a.active ? 'off' : 'on'}:${a.id}" ${busy ? 'disabled' : ''}></button>`;
-      return `<div class="accountRow">${control}<details data-id="${a.id}"${focusAccount === a.id ? " open" : ""}><summary>${panelRing(a.id, v)}<div><b>Account ${pad(a.id)}</b><small>${a.blocked ? (a.active ? "Off not confirmed" : "Off · manual") : t === panelDash ? "Reset time unavailable" : t === "Due" ? "Reset due" : `Resets in ${t}`}</small></div><strong class="${panelLow(v) ? "warn" : ""}">${panelPct(v)}</strong>${icon("next", 14)}</summary><p>${a.blocked ? "Excluded from automatic rotation" : a.fault ? "Last quota check failed" : descriptions[selected]}${threshold}<br>${checked}</p></details></div>`;
+      return `<div class="accountRow">${control}<details data-id="${a.id}"${focusAccount === a.id ? " open" : ""}><summary>${panelRing(a.id, v)}<div><b>Account ${pad(a.id)}</b><small>${a.blocked ? (a.active ? "Off not confirmed" : "Off · manual") : t === panelDash ? "Reset time unavailable" : t === "Due" ? "Reset due" : `Resets in ${t}`}</small></div><strong class="${panelLow(v) ? "warn" : ""}">${panelPct(v)}</strong>${icon("next", 14)}</summary><p>${a.blocked ? "Excluded from automatic rotation" : a.fault ? "Last quota check failed" : descriptions[selected]}${threshold}<br>${checked}${forecastLabel(a,now) ? `<br>${forecastLabel(a,now)}` : ""}</p><label class="setting">Priority<select name="priority:${a.id}" ${busy ? "disabled":""}>${[[1,"High"],[0,"Normal"],[-1,"Reserve"]].map(([rank,label])=>`<option value="${rank}" ${rank===(a.rank??0)?"selected":""}>${label}</option>`).join("")}</select></label></details></div>`;
     })
     .join("");
   const freshness = panelFreshness();
@@ -341,12 +348,14 @@ function pulse() {
     history = panelHistory(true, now),
     active = groups()[0].length;
   const limit = state.observed ? active * state.config.rpm_per_slot : null;
+  const timeline = (state.timeline ?? []).map(([at,kind,id,why]) =>
+    `<div class="split"><time>${panelTime(at,true)}</time><span>${id ? 'A'+pad(id)+' · ' : ''}${safeText(kind)}</span><small>${safeText(why)}</small></div>`).join('');
   const events = state.activity.changes
     .filter(([t]) => t >= history.start && t <= now)
     .sort((a, b) => b[0] - a[0]);
   const time = (t) => panelTime(t, range === 1);
   const freshness = panelFreshness();
-  return `<div class="surface"><div class="sheetHead"><h2>Codex activity</h2>${panelTabs(["1h", "24h"], range, "range")}</div><div class="split"><div><b class="big">${panelNumber(state.rpm)}</b> RPM</div><div class="warn">${limit == null ? "Capacity unavailable" : `${limit} RPM · ${active} × ${state.config.rpm_per_slot}`}</div></div><div class="plot" style="margin-top:14px">${panelChart(true, history, limit)}</div><div class="axis"><span>${time(history.start)}</span><span>${time(now - history.duration / 2)}</span><span>${time(now)}</span></div><div class="trio"><div><small>Peak RPM</small><b>${panelNumber(history.peak)}</b></div><div><small>Pending</small><b>${panelNumber(state.pending)}</b></div><div><small>Tokens today</small><b>${panelCompact(state.tokens)}</b></div></div>${freshness ? panelEmpty(freshness) : ""}<div class="events"><b>Recent changes</b>${events.length ? events.map(([t, from, to]) => `<div class="split"><span class="flex"><time>${time(t)}</time><i class="dot accent"></i>${to > from ? "Scaled up" : to < from ? "Scaled down" : "Rotated"}</span><b>${from} to ${to}</b></div>`).join("") : panelEmpty("No changes in this range")}</div></div>`;
+  return `<div class="surface"><div class="sheetHead"><h2>Codex activity</h2>${panelTabs(["1h", "24h"], range, "range")}</div><div class="split"><div><b class="big">${panelNumber(state.rpm)}</b> RPM</div><div class="warn">${limit == null ? "Capacity unavailable" : `${limit} RPM · ${active} × ${state.config.rpm_per_slot}`}</div></div><div class="plot" style="margin-top:14px">${panelChart(true, history, limit)}</div><div class="axis"><span>${time(history.start)}</span><span>${time(now - history.duration / 2)}</span><span>${time(now)}</span></div><div class="trio"><div><small>Peak RPM</small><b>${panelNumber(history.peak)}</b></div><div><small>Pending</small><b>${panelNumber(state.pending)}</b></div><div><small>Tokens today</small><b>${panelCompact(state.tokens)}</b></div></div>${freshness ? panelEmpty(freshness) : ""}<div class="events"><div class="split"><b>Rotation · 7 days</b><small>${state.config.enabled ? state.config.auto ? safeText(state.scale || "Waiting for RPM") : "Manual target" : "Paused"}</small></div>${state.history_error ? panelEmpty("Activity storage unavailable") : ""}${timeline || (events.length ? events.map(([t, from, to]) => `<div class="split"><span class="flex"><time>${time(t)}</time><i class="dot accent"></i>${to > from ? "Scaled up" : to < from ? "Scaled down" : "Rotated"}</span><b>${from} to ${to}</b></div>`).join("") : panelEmpty("No recent changes"))}</div></div>`;
 }
 
 function orbit() {

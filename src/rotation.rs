@@ -58,6 +58,11 @@ pub struct DecisionInput<'a> {
 }
 
 pub fn decide(input: &DecisionInput<'_>) -> Decision {
+    decide_ranked(input, &HashMap::new())
+}
+
+pub(crate) fn decide_ranked(input: &DecisionInput<'_>, ranks: &HashMap<String, i8>) -> Decision {
+    let rank = |id: &str| ranks.get(id).copied().unwrap_or(0);
     if !(2..=8).contains(&input.target) {
         return Decision::Hold("Target must be 2–8 slots");
     }
@@ -88,6 +93,7 @@ pub fn decide(input: &DecisionInput<'_>) -> Decision {
             .min_by(|a, b| {
                 is_healthy(a)
                     .cmp(&is_healthy(b))
+                    .then_with(|| rank(&a.id).cmp(&rank(&b.id)))
                     .then_with(|| quota(a).total_cmp(&quota(b)))
                     .then_with(|| is_boosted(b).cmp(&is_boosted(a)))
                     .then_with(|| a.id.cmp(&b.id))
@@ -124,7 +130,9 @@ pub fn decide(input: &DecisionInput<'_>) -> Decision {
             (percent > 20.0).then_some((&account.id, percent, reset))
         })
         .min_by(|a, b| {
-            b.1.total_cmp(&a.1)
+            rank(b.0)
+                .cmp(&rank(a.0))
+                .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| a.2.is_none().cmp(&b.2.is_none()))
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.0.cmp(b.0))
@@ -136,5 +144,91 @@ pub fn decide(input: &DecisionInput<'_>) -> Decision {
             old: old.id.clone(),
             new: new.clone(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(id: &str, active: bool, percent: f64) -> Account {
+        Account {
+            id: id.into(),
+            active,
+            quota: Quota::Known {
+                percent,
+                reset_at: None,
+            },
+            threshold: Some(10),
+        }
+    }
+
+    #[test]
+    fn standby_priority_only_ranks_eligible_accounts_and_preserves_tiebreakers() {
+        let accounts = [
+            account("active", true, 50.0),
+            account("ineligible-high", false, 20.0),
+            account("lower-high", false, 30.0),
+            account("higher-high", false, 40.0),
+            account("normal", false, 99.0),
+        ];
+        let ranks = HashMap::from([
+            ("ineligible-high".into(), 1),
+            ("lower-high".into(), 1),
+            ("higher-high".into(), 1),
+        ]);
+        let input = DecisionInput {
+            accounts: &accounts,
+            target: 2,
+            standbys_read: true,
+            retire_authorized: false,
+            boosted_id: None,
+            pending: None,
+        };
+        assert_eq!(
+            decide_ranked(&input, &ranks),
+            Decision::Fill("higher-high".into())
+        );
+        assert_eq!(decide(&input), Decision::Fill("normal".into()));
+    }
+
+    #[test]
+    fn retirement_checks_health_and_pending_before_priority() {
+        let accounts = [
+            account("reserve", true, 90.0),
+            account("normal", true, 50.0),
+            account("high", true, 30.0),
+        ];
+        let ranks = HashMap::from([("reserve".into(), -1), ("high".into(), 1)]);
+        let pending = HashMap::new();
+        let mut input = DecisionInput {
+            accounts: &accounts,
+            target: 2,
+            standbys_read: false,
+            retire_authorized: true,
+            boosted_id: None,
+            pending: Some(&pending),
+        };
+        assert_eq!(
+            decide_ranked(&input, &ranks),
+            Decision::Retire("reserve".into())
+        );
+        let busy = HashMap::from([("reserve".into(), 1)]);
+        input.pending = Some(&busy);
+        assert_eq!(
+            decide_ranked(&input, &ranks),
+            Decision::Retire("normal".into())
+        );
+        let unhealthy = [
+            accounts[0].clone(),
+            accounts[1].clone(),
+            account("high", true, 5.0),
+        ];
+        input.accounts = &unhealthy;
+        input.pending = Some(&pending);
+        assert_eq!(
+            decide_ranked(&input, &ranks),
+            Decision::Retire("high".into())
+        );
     }
 }

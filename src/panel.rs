@@ -66,9 +66,19 @@ impl Labels {
                 _ => (None,None),
             };
             json!({"id":id,"active":a.active,"blocked":s.blocked.contains(&a.id),"ready":!s.blocked.contains(&a.id) && s.observed && a.ready,"threshold":a.threshold,
+                "rank":s.ranks.get(&a.id).copied().unwrap_or(0),"eta":s.estimates.get(&a.id),
                 "checked_at":a.checked_at,"percent":percent,"reset_at":reset_at,"fault":a.quota == Quota::AccountFault})
         }).collect();
+        let timeline: Vec<_> = s
+            .timeline
+            .iter()
+            .map(|event| {
+                let number = event.account.as_ref().and_then(|id| self.numbers.get(id));
+                json!([event.at, event.kind, number, event.reason])
+            })
+            .collect();
         json!({"accounts":accounts,"connected":s.connected,"observed":s.observed,"stale":s.stale,
+            "timeline":timeline,"scale":s.scale,"mask":s.mask,
             "switching":s.switching,"notice":s.account_notice,
             "tokens":s.codex_tokens,"rpm":s.codex_rpm,"pending":s.pending,"desired":s.desired,
             "activity":s.activity.as_ref(),"history_error":s.history_error,"reason":s.reason,"checking":s.checking,

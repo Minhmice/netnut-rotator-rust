@@ -276,6 +276,8 @@ pub fn run(
         })
     })?;
     let mut current = Status::default();
+    let mut alerts = netnut_rotator_rust::alerts::Alerts::default();
+    let started = std::time::Instant::now();
     let mut initialized = false;
     let mut failure = None;
     events.run_return(|event, target_loop, flow| {
@@ -334,6 +336,20 @@ pub fn run(
                     "ready" => p.show(&current, compact),
                     "drag" => p.drag(),
                     "pin" => p.toggle_pin(),
+                    key if key.starts_with("priority:") || key.starts_with("alert:") => {
+                        let mut parts=key.split(':');
+                        if let (Some(kind),Some(n),Some(value),None)=(parts.next(),parts.next(),parts.next(),parts.next()) {
+                            match kind {
+                                "priority"=>if let (Some(account),Ok(rank @ -1..=1))=(n.parse().ok().and_then(|number|p.account(number)),value.parse::<i8>()){
+                                    let _=tx.send(Command::Priority(account,rank));
+                                },
+                                "alert"=>if let (Ok(bit @ (1|2|4|8)),"0"|"1")=(n.parse::<u8>(),value){
+                                    let _=tx.send(Command::Alert(bit,value=="1"));
+                                },
+                                _=>(),
+                            }
+                        }
+                    }
                     key if key.starts_with("on:") || key.starts_with("off:") => {
                         if let Some(account) = key.split_once(':').and_then(|(_,n)|n.parse().ok()).and_then(|n|p.account(n)) {
                             let _ = tx.send(Command::Account(account,key.starts_with("on:")));
@@ -357,6 +373,7 @@ pub fn run(
             }
             Event::UserEvent(Update::State(s)) => {
                 let s = *s;
+                alerts.observe(&s,s.mask,started.elapsed().as_secs());
                 if let Some(p)=&mut panel {p.update(&s);}
                 if !initialized || current.observed != s.observed || current.active.len() != s.active.len()
                     || current.desired != s.desired || current.codex_tokens != s.codex_tokens

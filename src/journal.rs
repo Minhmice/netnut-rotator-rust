@@ -1,4 +1,7 @@
+mod priority;
+mod timeline;
 use std::path::Path;
+pub use timeline::Event;
 
 use rusqlite::{
     Connection, Error, OptionalExtension, Result, Transaction, TransactionBehavior, params,
@@ -60,6 +63,9 @@ impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(priority::SCHEMA)?;
+        tx.execute_batch(timeline::SCHEMA)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS notifications (singleton INTEGER PRIMARY KEY CHECK(singleton=1), mask INTEGER NOT NULL CHECK(mask BETWEEN 0 AND 15)); INSERT OR IGNORE INTO notifications VALUES(1,15);")?;
         let legacy: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info('settings'))
                  AND NOT EXISTS (SELECT 1 FROM pragma_table_info('settings') WHERE name = 'auto')",
@@ -136,6 +142,18 @@ impl Journal {
         Ok(Self(db))
     }
 
+    pub(crate) fn alert_mask(&self) -> Result<u8> {
+        self.0.query_row(
+            "SELECT mask FROM notifications WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+    }
+    pub(crate) fn set_alert_mask(&self, mask: u8) -> Result<()> {
+        self.0
+            .execute("UPDATE notifications SET mask=?1 WHERE singleton=1", [mask])?;
+        Ok(())
+    }
     pub fn disabled(&self, url: &str) -> Result<std::collections::HashSet<String>> {
         self.0
             .prepare("SELECT id FROM manual_off WHERE url=?1")?
@@ -195,7 +213,7 @@ impl Journal {
                 ));
             }
             tx.execute_batch(
-                "DELETE FROM thresholds; DELETE FROM activity_rpm; DELETE FROM activity_changes;",
+                "DELETE FROM rotation_events; DELETE FROM thresholds; DELETE FROM activity_rpm; DELETE FROM activity_changes;",
             )?;
         }
         tx.execute(
@@ -299,6 +317,17 @@ impl Journal {
         Ok(())
     }
 
+    pub(crate) fn complete(&self, intent: &Intent, at: u64, cause: &str) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        if let Some(id) = intent.old.as_deref() {
+            self.record_event(at, "Retired", Some(id), cause)?;
+        }
+        if let Some(id) = intent.new.as_deref() {
+            self.record_event(at, "Activated", Some(id), cause)?;
+        }
+        self.finish()?;
+        tx.commit()
+    }
     pub fn set_confirmed(&self) -> Result<()> {
         if self
             .0

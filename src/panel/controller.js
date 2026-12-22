@@ -77,6 +77,8 @@ function prefs() {
     ${select("interval", "Active checks", c.interval, cadence, duration)}
     ${select("standby", "Standby checks", c.standby_interval, cadence.slice(5), duration)}
     <label class="setting">Open at sign-in<input type="checkbox" name="login" ${c.autostart ? "checked" : ""}></label>
+    <h2>Notifications</h2>
+    ${['No ready standby','9Router offline','Authentication issue','Over capacity'].map((name,i)=>`<label class="setting">${name}<input type="checkbox" name="alert:${1<<i}" ${state.mask & (1<<i) ? 'checked':''}></label>`).join('')}
     <p class="help" id="reason"></p><button class="done" data-go="settings">Done</button></div>`;
 }
 
@@ -162,7 +164,7 @@ function receive(next, initialCompact, windows, initialPin = false) {
   });
   if (action) $all(action)[index]?.focus({ preventScroll: true });
   if (name) $(`[name="${name}"]`)?.focus({ preventScroll: true });
-  if (summary) {
+  if (summary && !name) {
     const target = $(`details[data-id="${summary}"] summary`) ?? $(`[data-go="group${group}"]`);
     target?.focus({ preventScroll: true });
   }
@@ -257,7 +259,7 @@ document.addEventListener("click", (e) => {
 document.addEventListener("change", (e) => {
   const input = e.target;
   if (!input.name) return;
-  const cmd = ["auto", "login"].includes(input.name)
+  const cmd = input.name.startsWith('alert:') ? input.name + ':' + Number(input.checked) : ["auto", "login"].includes(input.name)
     ? input.name
     : `${input.name}:${input.value}`;
   // The engine is authoritative, including cancelled reductions and rejected changes.

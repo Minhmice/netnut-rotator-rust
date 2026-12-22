@@ -5,7 +5,7 @@ use tokio::time::Instant;
 use futures_util::{StreamExt, stream};
 
 use crate::journal::{Config, Intent, Journal};
-use crate::rotation::{Account, Decision, DecisionInput, Quota, decide};
+use crate::rotation::{Account, Decision, DecisionInput, Quota, decide_ranked};
 use crate::router::RouterClient;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -188,6 +188,7 @@ async fn reconcile(
     journal: &Journal,
     cfg: &Config,
     intent: &Intent,
+    cause: &str,
     mut accounts: Vec<Account>,
     samples: &mut HashMap<String, QuotaSample>,
 ) -> Result<(Vec<Account>, &'static str), CycleError> {
@@ -339,7 +340,7 @@ async fn reconcile(
                         journal.set_boosted_id(None)?;
                     }
                 }
-                journal.finish()?;
+                journal.complete(intent, now_ms() / 1000, cause)?;
                 return Ok((accounts, "Confirmed Codex update"));
             }
             Flow::Hold => return Ok((accounts, "Codex update awaiting confirmed readback")),
@@ -349,6 +350,7 @@ async fn reconcile(
 
 #[derive(Default)]
 pub struct Pool {
+    pub(crate) scale_reason: &'static str,
     standby: HashMap<String, Option<QuotaSample>>,
     active: Vec<AccountView>,
     readback_standby: HashMap<String, QuotaSample>,
@@ -522,8 +524,16 @@ impl Pool {
                     false,
                 );
             }
-            let (accounts, reason) =
-                reconcile(client, journal, cfg, &intent, accounts, &mut samples).await?;
+            let (accounts, reason) = reconcile(
+                client,
+                journal,
+                cfg,
+                &intent,
+                "Handoff confirmed",
+                accounts,
+                &mut samples,
+            )
+            .await?;
             return self.observe(
                 accounts,
                 journal,
@@ -583,15 +593,19 @@ impl Pool {
         } else {
             None
         };
+        let ranks = journal.priorities(&cfg.url)?;
         let plan = |accounts: &[Account], standbys_read| {
-            decide(&DecisionInput {
-                accounts,
-                target: cfg.target,
-                standbys_read,
-                retire_authorized,
-                boosted_id: boosted.as_deref(),
-                pending: pending.as_ref(),
-            })
+            decide_ranked(
+                &DecisionInput {
+                    accounts,
+                    target: cfg.target,
+                    standbys_read,
+                    retire_authorized,
+                    boosted_id: boosted.as_deref(),
+                    pending: pending.as_ref(),
+                },
+                &ranks,
+            )
         };
         let mut decision = plan(&accounts, false);
         if decision == Decision::ReadStandbys {
@@ -656,9 +670,25 @@ impl Pool {
             confirmed: false,
             boosted,
         };
+        let cause = match (&intent.old, &intent.new) {
+            (Some(id), Some(_)) => {
+                if accounts
+                    .iter()
+                    .any(|a| a.id == *id && a.quota == Quota::AccountFault)
+                {
+                    "Auth fault"
+                } else {
+                    "Low quota"
+                }
+            }
+            _ if self.scale_reason.is_empty() || self.scale_reason == "Stable load" => {
+                "Slot target"
+            }
+            _ => self.scale_reason,
+        };
         journal.begin(&intent)?;
         let (accounts, reason) =
-            reconcile(client, journal, cfg, &intent, accounts, &mut samples).await?;
+            reconcile(client, journal, cfg, &intent, cause, accounts, &mut samples).await?;
         let changed = intent
             .new
             .as_deref()

@@ -26,6 +26,22 @@ test('desktop panel', { timeout: 15000 }, async t => {
     await push();
   });
   t.afterEach(() => page.close());
+  await t.test('priority, quota forecast, timeline and notification choices', async () => {
+    await push({...snapshot, mask:15, scale:'Queue rising', accounts:[{...snapshot.accounts[0], eta:Math.floor(Date.now()/1000)+5400, rank:1}],timeline:[[Math.floor(Date.now()/1000),'Enabled',1,'Manual']]});
+    assert.match(await page.locator('.surface').last().innerText(), /1h 30m/);
+    await page.click('nav [data-go=page1]');
+    await page.click('.roster summary');
+    const priority=page.locator('[name="priority:1"]');
+    assert.equal(await priority.inputValue(),'1');
+    await priority.selectOption('-1');
+    assert.equal(await page.evaluate(()=>sent.at(-1)),'priority:1:-1');
+    await page.click('nav [data-go=page2]');
+    assert.match(await page.locator('.events').innerText(),/Manual/);
+    assert.match(await page.locator('.surface').innerText(),/Queue rising/);
+    await page.click('.chrome [data-go=settings]');
+    await page.click('[name="alert:2"]');
+    assert.equal(await page.evaluate(()=>sent.at(-1)),'alert:2:0');
+  });
 
   await t.test('account switch requests explicit state and waits for router confirmation', async () => {
     await page.click('nav [data-go="page1"]');

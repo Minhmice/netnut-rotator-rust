@@ -6,6 +6,8 @@ pub(crate) struct Demand {
     previous: Option<(Instant, u64)>,
     up: Option<u8>,
     low: u8,
+    pending: Option<u64>,
+    pending_rises: u8,
 }
 
 impl Demand {
@@ -30,6 +32,45 @@ impl Demand {
     pub fn reset_window(&mut self) {
         self.up = None;
         self.low = 0;
+        self.pending = None;
+        self.pending_rises = 0;
+    }
+
+    pub fn adaptive_target(
+        &mut self,
+        cfg: &Config,
+        current: u8,
+        rpm: u64,
+        pending: Option<u64>,
+    ) -> (u8, &'static str) {
+        if matches!((self.pending, pending), (Some(previous), Some(next)) if next > previous) {
+            self.pending_rises = self.pending_rises.saturating_add(1);
+        } else {
+            self.pending_rises = 0;
+        }
+        self.pending = pending;
+
+        if current >= cfg.min_slots && current < cfg.max_slots && self.pending_rises >= 2 {
+            self.reset_window();
+            return (current + 1, "queue-growing");
+        }
+
+        let pressure = pending.is_some_and(|pending| pending > 0);
+        if pressure {
+            self.low = 0;
+        }
+        let next = self.target(cfg, current, rpm);
+        if pressure {
+            self.low = 0;
+        }
+        let reason = match next.cmp(&current) {
+            std::cmp::Ordering::Greater if current < cfg.min_slots => "minimum-slots",
+            std::cmp::Ordering::Greater => "rpm-up",
+            std::cmp::Ordering::Less => "rpm-down",
+            std::cmp::Ordering::Equal if pressure => "queue-pressure",
+            std::cmp::Ordering::Equal => "stable",
+        };
+        (next, reason)
     }
 
     pub fn target(&mut self, cfg: &Config, current: u8, rpm: u64) -> u8 {
@@ -67,6 +108,57 @@ impl Demand {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn rising_pending_adds_one_slot_before_rpm_hysteresis() {
+        let mut d = Demand::default();
+        let cfg = Config::default();
+        assert_eq!(d.adaptive_target(&cfg, 2, 20, Some(0)).0, 2);
+        assert_eq!(d.adaptive_target(&cfg, 2, 20, Some(1)).0, 2);
+        assert_eq!(
+            d.adaptive_target(&cfg, 2, 20, Some(2)),
+            (3, "queue-growing")
+        );
+        assert_eq!(d.adaptive_target(&cfg, 3, 20, Some(3)).0, 3);
+        assert_eq!(d.adaptive_target(&cfg, 3, 20, Some(4)).0, 3);
+        assert_eq!(d.adaptive_target(&cfg, 3, 41, Some(5)).0, 4);
+        assert_eq!(d.adaptive_target(&cfg, 8, 0, Some(6)).0, 8);
+        assert_eq!(d.adaptive_target(&cfg, 8, 0, Some(u64::MAX)).0, 8);
+    }
+
+    #[test]
+    fn spikes_missing_queue_and_reset_do_not_carry_pressure_forward() {
+        let mut d = Demand::default();
+        let cfg = Config::default();
+        for pending in [0, 100, 0, 1] {
+            assert_eq!(d.adaptive_target(&cfg, 2, 0, Some(pending)).0, 2);
+        }
+        assert_eq!(d.adaptive_target(&cfg, 2, 41, None).0, 2);
+        assert_eq!(d.adaptive_target(&cfg, 2, 45, None).0, 5);
+        assert_eq!(d.adaptive_target(&cfg, 2, 0, Some(2)).0, 2);
+        assert_eq!(d.adaptive_target(&cfg, 2, 0, Some(3)).0, 2);
+        d.reset_window();
+        assert_eq!(d.adaptive_target(&cfg, 2, 0, Some(4)).0, 2);
+    }
+
+    #[test]
+    fn backlog_blocks_retirement_and_clears_low_rpm_streak() {
+        let mut d = Demand::default();
+        let cfg = Config::default();
+        for _ in 0..9 {
+            assert_eq!(d.adaptive_target(&cfg, 3, 0, None).0, 3);
+        }
+        for _ in 0..12 {
+            assert_eq!(
+                d.adaptive_target(&cfg, 3, 0, Some(5)),
+                (3, "queue-pressure")
+            );
+        }
+        for _ in 0..9 {
+            assert_eq!(d.adaptive_target(&cfg, 3, 0, Some(0)).0, 3);
+        }
+        assert_eq!(d.adaptive_target(&cfg, 3, 0, None).0, 2);
+    }
     #[test]
     fn two_high_minutes_ten_low_minutes_and_bounds() {
         let mut d = Demand::default();

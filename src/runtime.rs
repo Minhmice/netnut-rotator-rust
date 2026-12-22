@@ -63,6 +63,11 @@ impl Credentials {
 
 #[derive(Clone, Default)]
 pub struct Status {
+    pub mask: u8,
+    pub ranks: Arc<std::collections::HashMap<String, i8>>,
+    pub estimates: Arc<std::collections::HashMap<String, u64>>,
+    pub timeline: Arc<[crate::journal::Event]>,
+    pub scale: &'static str,
     pub config: Config,
     pub connected: bool,
     pub observed: bool,
@@ -88,6 +93,8 @@ pub struct Status {
 }
 
 pub enum Command {
+    Priority(String, i8),
+    Alert(u8, bool),
     Rotation(bool),
     Target(u8, Vec<String>),
     Interval(u64),
@@ -108,6 +115,7 @@ enum NextCheck {
 }
 
 pub struct Runtime {
+    forecast: crate::forecast::Forecast,
     journal: Journal,
     data: PathBuf,
     client: Option<RouterClient>,
@@ -122,17 +130,20 @@ impl Runtime {
     pub fn open(data: &Path) -> rusqlite::Result<Self> {
         let journal = Journal::open(&data.join("state.sqlite3"))?;
         let config = journal.config()?;
+        let mask = journal.alert_mask()?;
         Ok(Self {
             journal,
             data: data.into(),
             client: None,
             status: Status {
+                mask,
                 desired: config.target,
                 config,
                 ..Default::default()
             },
             retire: None,
             demand: Demand::default(),
+            forecast: Default::default(),
             pool: Pool::default(),
             last_usage: None,
             pending_by_account: None,
@@ -154,10 +165,12 @@ impl Runtime {
         self.retire = None;
         self.demand = Demand::default();
         self.pool = Pool::default();
+        self.forecast = Default::default();
         self.last_usage = None;
         self.pending_by_account = None;
         self.client = Some(client);
         self.status = Status {
+            mask: self.status.mask,
             desired: config.target,
             config,
             connected: true,
@@ -167,6 +180,34 @@ impl Runtime {
         Ok(())
     }
     fn apply(&mut self, action: Command) -> Result<(), &'static str> {
+        if let Command::Alert(bit @ (1 | 2 | 4 | 8), on) = action {
+            let mask = if on {
+                self.status.mask | bit
+            } else {
+                self.status.mask & !bit
+            };
+            self.journal
+                .set_alert_mask(mask)
+                .map_err(|_| "Notification preference not saved")?;
+            self.status.mask = mask;
+            return Ok(());
+        }
+        if let Command::Priority(ref id, rank) = action {
+            if !self.status.observed || !self.status.accounts.iter().any(|a| a.id == *id) {
+                return Err("Refresh accounts before changing priority");
+            }
+            self.journal
+                .set_priority(&self.status.config.url, id, rank)
+                .map_err(|_| "Priority not saved")?;
+            let ranks = Arc::make_mut(&mut self.status.ranks);
+            if rank == 0 {
+                ranks.remove(id);
+            } else {
+                ranks.insert(id.clone(), rank);
+            }
+            self.status.account_notice = "Priority saved";
+            return Ok(());
+        }
         if matches!(action, Command::Refresh) {
             if self.client.is_none() {
                 self.connect()?;
@@ -252,6 +293,16 @@ impl Runtime {
             }
         }
         let accounts = self.pool.account_views(self.status.config.standby_interval);
+        let now = now_ms() / 1000;
+        let mut estimates = self.forecast.update(&accounts, now);
+        for seconds in estimates.values_mut() {
+            *seconds = seconds.saturating_add(now);
+        }
+        self.status.estimates = Arc::new(estimates);
+        match self.journal.priorities(&self.status.config.url) {
+            Ok(ranks) => self.status.ranks = Arc::new(ranks),
+            Err(_) => self.status.account_notice = "Could not read priorities",
+        }
         self.status.accounts = accounts.into();
         self.update_pending();
     }
@@ -287,12 +338,24 @@ impl Runtime {
         }
         // The initial sample has no rate. Do not erase an existing point after a restart.
         let at = now_ms() / 1000;
+        let pruned = self.journal.prune_events(at);
         let record = if self.last_usage.is_some() || s.codex_rpm.is_some() {
             self.journal.record_rpm(at, s.codex_rpm)
         } else {
             Ok(())
         };
-        s.history_error = record.is_err();
+        s.history_error = record.is_err() || pruned.is_err();
+        if s.timeline
+            .last()
+            .is_some_and(|e| e.at < at.saturating_sub(604800))
+        {
+            s.timeline = s
+                .timeline
+                .iter()
+                .filter(|e| e.at >= at.saturating_sub(604800))
+                .cloned()
+                .collect();
+        }
         match self.journal.activity(at) {
             Ok(activity) => s.activity = Arc::new(activity),
             Err(_) => s.history_error = true,
@@ -311,9 +374,20 @@ impl Runtime {
         let current = s.active.len().clamp(2, 8) as u8;
         let Some(rpm) = s.codex_rpm else {
             s.desired = current;
+            s.scale = "Waiting for RPM";
             return false;
         };
-        let next = self.demand.target(&s.config, current, rpm);
+        let (next, why) = self
+            .demand
+            .adaptive_target(&s.config, current, rpm, s.pending);
+        s.scale = match why {
+            "queue-growing" => "Queue growing",
+            "minimum-slots" => "Minimum slots",
+            "rpm-up" => "High RPM",
+            "rpm-down" => "Low RPM",
+            "queue-pressure" => "Pending requests",
+            _ => "Stable load",
+        };
         s.desired = next;
         next != current || s.active.len() < usize::from(s.config.min_slots)
     }
@@ -335,6 +409,13 @@ impl Runtime {
             cfg.target = s.desired;
         }
         let client = self.client.as_ref().unwrap();
+        self.pool.scale_reason = if cfg.auto && usable {
+            s.scale
+        } else if cfg.auto {
+            "Auto target"
+        } else {
+            "Manual target"
+        };
         let retire = if cfg.auto {
             (usable && s.observed).then_some(s.active.as_slice())
         } else {
@@ -378,6 +459,13 @@ impl Runtime {
                 }
                 s.observed = true;
                 s.updated_at = Some(at);
+
+                if obs.changed || s.timeline.is_empty() || s.active != obs.active {
+                    match self.journal.events(at) {
+                        Ok(rows) => s.timeline = rows.into(),
+                        Err(_) => s.history_error = true,
+                    }
+                }
                 s.active = obs.active;
                 s.quotas = obs.quotas;
                 s.reason = obs.reason;
@@ -430,6 +518,12 @@ impl Runtime {
                             _=> Err("Refresh accounts before changing them"),
                         };
                         self.status.switching=false;
+                        if result.is_ok(){
+                            let at=now_ms()/1000;
+                            match self.journal.record_event(at,if on {"Enabled"} else {"Disabled"},Some(&id),"Manual").and_then(|_| self.journal.events(at)) {
+                                Ok(rows)=>self.status.timeline=rows.into(), Err(_)=>self.status.history_error=true,
+                            }
+                        }
                         self.status.account_notice=match result {Ok(()) if on=>"Account enabled", Ok(())=>"Off until you enable it · Waiting",Err(e)=>e};
                         self.status.checking=connected;
                         check=Instant::now();
@@ -441,7 +535,7 @@ impl Runtime {
                     let reschedule=matches!(action,Command::Interval(_));
                     let scan=matches!(action,Command::StandbyInterval(_));
                     match self.apply(action){
-                        Err(e)=>self.status.reason=e,
+                        Err(e)=>{self.status.reason=e;self.status.account_notice=e;},
                         Ok(())=>{
                             if refresh{check=Instant::now();self.status.checking=true;}
                             if reschedule{check=Instant::now()+Duration::from_secs(self.status.config.interval);}

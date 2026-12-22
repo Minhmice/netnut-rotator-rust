@@ -1450,6 +1450,11 @@ body {
 .controls .linkState {
   max-width: 110px;
 }
+.line:has(.estimate) { grid-template-columns: 80px minmax(20px,1fr) 36px 86px; }
+.estimate { display:block; color:var(--lime); font-size:10px; white-space:nowrap; }
+.surface > h2 { margin-top:16px; }
+.events .split small { text-align:right; color:var(--muted); }
+.accountRow .setting { margin:0 0 8px 4px; }
 .setting input {
   accent-color: var(--fire);
 }
