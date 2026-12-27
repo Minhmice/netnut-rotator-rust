@@ -99,10 +99,6 @@ fn threshold() -> Result<u8, CycleError> {
     }
 }
 
-fn healthy(account: &Account) -> bool {
-    matches!((account.quota, account.threshold), (Quota::Known { percent, .. }, Some(t)) if percent.is_finite() && percent > f64::from(t) && percent <= 100.0)
-}
-
 async fn read_active_quotas(
     client: &RouterClient,
     accounts: &mut [Account],
@@ -124,10 +120,6 @@ fn state(accounts: &[Account], id: &str) -> Option<bool> {
         .iter()
         .find(|account| account.id == id)
         .map(|account| account.active)
-}
-
-fn eligible(q: Quota) -> bool {
-    matches!(q, Quota::Known {percent,..} if percent>20.0 && percent<=100.0)
 }
 
 async fn idle(client: &RouterClient, id: &str) -> Result<bool, CycleError> {
@@ -157,7 +149,8 @@ pub async fn manual_account(
         if accounts.iter().filter(|a| a.active).count() >= usize::from(limit) {
             return Err("Slot limit reached · turn another account off first");
         }
-        if !eligible(client.quota(id).await) {
+        if !matches!(client.quota(id).await, Quota::Known { percent, .. } if percent > 20.0 && percent <= 100.0)
+        {
             return Err("Verified session quota above 20% required");
         }
     }
@@ -238,7 +231,7 @@ async fn reconcile(
                 // A previously issued removal may have failed. Never replay it on stale evidence.
                 let fresh = client.quota(successor).await;
                 samples.insert(successor.to_owned(), QuotaSample::new(fresh));
-                if !eligible(fresh) {
+                if !fresh.eligible() {
                     journal.finish()?;
                     return Ok((accounts, "Standby not ready · kept current accounts"));
                 }
@@ -246,17 +239,11 @@ async fn reconcile(
                 for a in accounts.iter_mut().filter(|a| a.active) {
                     a.threshold = journal.threshold(&a.id)?;
                 }
-                let exhausted = accounts.iter().any(|a| {
-                    a.id == id
-                        && (a.quota == Quota::AccountFault
-                            || matches!(a.quota, Quota::Known { .. })
-                                && a.threshold.is_some()
-                                && !healthy(a))
-                });
+                let exhausted = accounts.iter().any(|a| a.id == id && a.needs_replacement());
                 if !exhausted
                     || !accounts
                         .iter()
-                        .any(|a| a.active && a.id != id && healthy(a))
+                        .any(|a| a.active && a.id != id && a.healthy())
                     || !idle(client, id).await?
                 {
                     journal.finish()?;
@@ -283,7 +270,7 @@ async fn reconcile(
                 } else {
                     candidate.quota
                 };
-                if !eligible(quota) {
+                if !quota.eligible() {
                     journal.finish()?;
                     return Ok((accounts, "Standby unavailable · reselecting next cycle"));
                 }
@@ -306,7 +293,7 @@ async fn reconcile(
                     }
                     if accounts
                         .iter()
-                        .filter(|a| a.active && a.id != id && healthy(a))
+                        .filter(|a| a.active && a.id != id && a.healthy())
                         .count()
                         < usize::from(cfg.target)
                         || !idle(client, id).await?
@@ -370,7 +357,8 @@ impl Pool {
                 .or(*cached);
             let quota = sample.map_or(Quota::Unknown, |sample| sample.quota);
             let ready = sample.is_some_and(|sample| sample.at.elapsed() < ttl)
-                && eligible(quota)
+                && quota.eligible()
+                && !quota.weekly().and_then(|weekly| weekly.reset_at).is_some_and(|reset| reset <= now as i64)
                 && !matches!(quota, Quota::Known { reset_at: Some(reset), .. } if reset <= now as i64);
             AccountView {
                 id: id.clone(),
@@ -645,9 +633,6 @@ impl Pool {
                 self.standby
                     .insert(id.clone(), Some(QuotaSample::new(quota)));
                 accounts.iter_mut().find(|a| a.id == *id).unwrap().quota = quota;
-                if eligible(quota) {
-                    break;
-                }
             }
         }
         let (old, new, boosted) = match decision {
@@ -709,9 +694,14 @@ mod tests {
     fn roster_only_marks_fresh_eligible_standbys_ready() {
         let mut pool = Pool::default();
         let now = now_ms() / 1000;
+        let weekly = Some(crate::rotation::QuotaWindow {
+            percent: 90.0,
+            reset_at: None,
+        });
         let eligible = Quota::Known {
             percent: 21.0,
             reset_at: None,
+            weekly,
         };
         let cases = [
             ("fresh", 0, eligible, true),
@@ -723,6 +713,7 @@ mod tests {
                 Quota::Known {
                     percent: 20.0,
                     reset_at: None,
+                    weekly,
                 },
                 false,
             ),
@@ -732,6 +723,7 @@ mod tests {
                 Quota::Known {
                     percent: 50.0,
                     reset_at: Some(now as i64),
+                    weekly,
                 },
                 false,
             ),

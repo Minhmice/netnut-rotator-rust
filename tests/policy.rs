@@ -1,8 +1,19 @@
-use netnut_rotator_rust::rotation::{Account, Decision, DecisionInput, Quota, decide};
+use netnut_rotator_rust::rotation::{Account, Decision, DecisionInput, Quota, QuotaWindow, decide};
 use std::collections::HashMap;
 
 fn known(percent: f64, reset_at: Option<i64>) -> Quota {
-    Quota::Known { percent, reset_at }
+    with_weekly(percent, reset_at, Some(100.0))
+}
+
+fn with_weekly(percent: f64, reset_at: Option<i64>, weekly: Option<f64>) -> Quota {
+    Quota::Known {
+        percent,
+        reset_at,
+        weekly: weekly.map(|percent| QuotaWindow {
+            percent,
+            reset_at: None,
+        }),
+    }
 }
 
 fn active(id: &str, quota: Quota, threshold: u8) -> Account {
@@ -38,6 +49,15 @@ fn input(accounts: &[Account], target: u8) -> DecisionInput<'_> {
 fn only_confirmed_exhaustion_or_account_fault_prompts_standby_reads() {
     for (quota, expected) in [
         (known(5.01, None), Decision::Keep),
+        (with_weekly(100.0, None, None), Decision::Keep),
+        (with_weekly(100.0, None, Some(0.0)), Decision::ReadStandbys),
+        (
+            Quota::WeeklyOnly(QuotaWindow {
+                percent: 0.0,
+                reset_at: None,
+            }),
+            Decision::ReadStandbys,
+        ),
         (known(5.0, None), Decision::ReadStandbys),
         (known(0.0, None), Decision::ReadStandbys),
         (Quota::AccountFault, Decision::ReadStandbys),

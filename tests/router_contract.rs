@@ -121,6 +121,7 @@ async fn complete_inventory_authorizes_only_codex_and_mutation_is_not_retried() 
             match mode.load(Ordering::Relaxed) {
                 4 => return (StatusCode::OK, Json(json!({"quotas":{"session":{"total":200,"used":50,"resetAt":1700000000000_i64},"weekly":{"remaining":0}}}))),
                 5 => return (StatusCode::OK, Json(json!({"message":"temporarily unavailable","quotas":{"session":{"total":100,"remaining":0}}}))),
+                6 => return (StatusCode::OK, Json(json!({"quotas":{"session":{"total":"invalid"},"weekly":{"total":100,"used":100,"resetAt":1800000000}}}))),
                 _ => {}
             }
             let status = match mode.load(Ordering::Relaxed) {
@@ -150,14 +151,22 @@ async fn complete_inventory_authorizes_only_codex_and_mutation_is_not_retried() 
         client.quota("a").await,
         Quota::Known {
             percent: 0.0,
-            reset_at: Some(1797897600)
+            reset_at: Some(1797897600),
+            weekly: Some(netnut_rotator_rust::rotation::QuotaWindow {
+                percent: 99.0,
+                reset_at: None
+            }),
         }
     ));
     assert!(matches!(client.quota("b").await, Quota::Unknown));
     broken.store(2, Ordering::Relaxed);
     assert!(matches!(
         client.quota("b").await,
-        Quota::Known { percent: 0.0, .. }
+        Quota::Known {
+            percent: 0.0,
+            weekly: None,
+            ..
+        }
     ));
     broken.store(3, Ordering::Relaxed);
     assert!(matches!(client.quota("b").await, Quota::Unknown));
@@ -166,11 +175,20 @@ async fn complete_inventory_authorizes_only_codex_and_mutation_is_not_retried() 
         client.quota("b").await,
         Quota::Known {
             percent: 75.0,
-            reset_at: Some(1700000000)
+            reset_at: Some(1700000000),
+            weekly: None,
         }
     );
     broken.store(5, Ordering::Relaxed);
     assert_eq!(client.quota("b").await, Quota::Unknown);
+    broken.store(6, Ordering::Relaxed);
+    assert_eq!(
+        client.quota("b").await,
+        Quota::WeeklyOnly(netnut_rotator_rust::rotation::QuotaWindow {
+            percent: 0.0,
+            reset_at: Some(1800000000)
+        })
+    );
     broken.store(0, Ordering::Relaxed);
     assert!(client.set_active("other-provider", true).await.is_err());
     assert!(client.set_active("b", true).await.is_err());

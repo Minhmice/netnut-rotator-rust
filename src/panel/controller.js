@@ -27,6 +27,8 @@ const pageIcons = ["home", "team", "pulse", "orbit"];
 const btn = (key, title, img = key) =>
   `<button class="action" data-go="${key}" title="${title}" aria-label="${title}">${icon(img)}</button>`;
 let state,
+  chartHistory,
+  historyRevision = 0,
   win,
   compact,
   pinned = false,
@@ -88,6 +90,58 @@ function lastCheck() {
   const elapsed = Math.max(0, panelNow() - state.updated_at);
   return elapsed < 5 ? "Just now" : panelAge(elapsed) + " ago";
 }
+const markup = new Map();
+function region(selector, html) {
+  const element = $(selector);
+  if (html == null) {
+    element?.remove();
+    markup.delete(selector);
+  } else if (markup.get(selector) !== html) {
+    if (element) element.outerHTML = html;
+    else $(".app").insertAdjacentHTML("beforeend", html);
+    markup.set(selector, html);
+  }
+}
+
+let quotaAccount = 0, quotaDays = 7, quotaRevision = 0, quotaData;
+function closeQuotaHistory() {
+  quotaAccount = 0;
+  quotaData = undefined;
+  ++quotaRevision;
+  $(".quotaHistory")?.remove();
+  $("[data-go^='quota:'][aria-expanded='true']")?.setAttribute("aria-expanded", "false");
+}
+function requestQuotaHistory(account, days) {
+  quotaAccount = account;
+  quotaDays = days;
+  quotaData = undefined;
+  updateQuotaHistory();
+  send(`quota-history:${account}:${days}:${++quotaRevision}`);
+}
+function receiveQuotaHistory(revision, rows) {
+  if (!quotaAccount || quotaRevision !== revision) return;
+  quotaData = rows;
+  updateQuotaHistory();
+}
+function updateQuotaHistory() {
+  if (!quotaAccount) return;
+  const row = $(`details[data-id="${quotaAccount}"][open]`);
+  if (!row) return closeQuotaHistory();
+  const button = row.querySelector("[data-go^='quota:']");
+  if (!button) return closeQuotaHistory();
+  $("[data-go^='quota:'][aria-expanded='true']")?.setAttribute("aria-expanded", "false");
+  button.setAttribute("aria-expanded", "true");
+  const previous = $(".quotaHistory");
+  if (previous?.parentNode === row && previous.rows === quotaData && previous.days === quotaDays) return;
+  const focus = previous?.contains(document.activeElement) ? document.activeElement.dataset.go : null;
+  previous?.remove();
+  row.insertAdjacentHTML("beforeend", quotaHistoryView(quotaData, quotaDays, quotaAccount));
+  const chart = row.lastElementChild;
+  chart.rows = quotaData;
+  chart.days = quotaDays;
+  if (focus) chart.querySelector(`[data-go="${focus}"]`)?.focus({preventScroll: true});
+}
+
 function render(focus = "") {
   const c = state.config;
   const narrow = compact && !settings;
@@ -102,21 +156,20 @@ function render(focus = "") {
         ? "Paused"
         : "Online";
   $("#unit").className = narrow ? "pocket" : "";
-  $(".app").innerHTML =
-    `<div class="chrome"><div class="brand">${logo}Netnut Rotator</div>
+  region(".chrome", `<div class="chrome"><div class="brand">${logo}Netnut Rotator</div>
     <div class="controls"><span class="linkState ${label === "Online" ? "good" : "warn"}"><i class="dot"></i>${label}</span>
     <button class="action" data-go="pin" title="Always on top" aria-label="Always on top" aria-pressed="${pinned}">${icon("pin")}</button>
-    ${settings ? btn("settings", "Back", "back") : btn("compact", compact ? "Expand" : "Pocket", compact ? "expand" : "shrink") + btn("settings", "Settings")}</div></div>
-    <div class="panelBody">${settings ? prefs() : compact ? pocket() : [overview, roster, pulse, orbit][page]()}</div>
-    ${
-      settings
-        ? ""
-        : `<div class="bottom split">
+    ${settings ? btn("settings", "Back", "back") : btn("compact", compact ? "Expand" : "Pocket", compact ? "expand" : "shrink") + btn("settings", "Settings")}</div></div>`);
+  const showPulse = !settings && !compact && page === 2;
+  const body = settings ? prefs() : compact ? pocket() : showPulse ? pulseMarkup : page === 0 ? overview() : page === 1 ? roster() : orbit();
+  region(".panelBody", `<div class="panelBody">${body}</div>`);
+  if (showPulse) updatePulse($("[data-pulse]"));
+  region(".bottom", settings ? null : `<div class="bottom split">
     <button class="flex accent" data-go="settings">${icon("auto", 15)}${c.auto ? `Auto · ${c.min_slots}–${c.max_slots}` : `Manual · ${c.target}`}</button>
-    <div class="check"><button data-go="refresh" aria-label="Refresh quota" title="Refresh quota" ${state.checking ? "disabled" : ""}>${icon("refresh", 14)}</button><span aria-live="polite">${lastCheck()}</span></div>
-    <button class="flex icon" data-go="pause" ${!state.connected && !c.enabled ? "disabled" : ""}>${icon(c.enabled ? "pause" : "play", 15)}${c.enabled ? "Pause" : "Resume"}</button></div>
-    ${compact ? "" : `<nav aria-label="Control center"><span aria-hidden="true" class="railmark" style="transform:translateX(${page * 100}%)"></span>${pages.map((p, i) => `<button data-go="page${i}" ${page === i ? 'aria-current="page"' : ""}>${icon(pageIcons[i], 15)}${p}</button>`).join("")}</nav>`}`
-    }`;
+    <div class="check"><button data-go="refresh" aria-label="Refresh quota" title="Refresh quota" ${state.checking ? "disabled" : ""}>${icon("refresh", 14)}</button><span aria-live="polite"></span></div>
+    <button class="flex icon" data-go="pause" ${!state.connected && !c.enabled ? "disabled" : ""}>${icon(c.enabled ? "pause" : "play", 15)}${c.enabled ? "Pause" : "Resume"}</button></div>`);
+  region("nav", settings || compact ? null : `<nav aria-label="Control center"><span aria-hidden="true" class="railmark" style="transform:translateX(${page * 100}%)"></span>${pages.map((p, i) => `<button data-go="page${i}" ${page === i ? 'aria-current="page"' : ""}>${icon(pageIcons[i], 15)}${p}</button>`).join("")}</nav>`);
+  updateAge();
   $(".linkState").title = state.reason;
   if (settings)
     $("#reason").textContent =
@@ -135,18 +188,30 @@ function setPinned(value) {
   $('[data-go="pin"]').setAttribute('aria-pressed', String(value));
 }
 
-function receive(next, initialCompact, windows, initialPin = false) {
-  const first = !state,
-    prior = state;
+function historyScope() {
+  if (settings || compact) return "none";
+  if (page === 0) return "overview";
+  if (page === 2) return range === 1 ? "day" : "hour";
+  return "none";
+}
+
+function receive(next, initialCompact, windows, initialPin, history) {
   state = next;
-  if (first) {
-    win = windows;
-    pinned = initialPin;
-    compact = initialCompact;
-    render();
-    arrive("open", { page, group, range, compact });
-    return;
-  }
+  win = windows;
+  pinned = initialPin;
+  compact = initialCompact;
+  chartHistory = history;
+  setupPanelGlow($(".app").style);
+  render();
+  arrive("open", { page, group, range, compact });
+}
+
+function updatePanel(next, history) {
+  const prior = state;
+  if (next) state = next;
+  const historyMatches = history?.revision === historyRevision && history.scope === historyScope();
+  if (historyMatches) chartHistory = history;
+  if (!next && !historyMatches) return;
   const body = $(".panelBody"),
     scroll = body.scrollTop,
     rosterTop = $(".roster")?.scrollTop;
@@ -158,27 +223,33 @@ function receive(next, initialCompact, windows, initialPin = false) {
   const name = active.name,
     summary = active.closest("details")?.dataset.id;
   render();
-  expanded.forEach((id) => {
+  if (body !== $(".panelBody")) expanded.forEach((id) => {
     const row = $(`details[data-id="${id}"]`);
     if (row) row.open = true;
   });
-  if (action) $all(action)[index]?.focus({ preventScroll: true });
-  if (name) $(`[name="${name}"]`)?.focus({ preventScroll: true });
-  if (summary && !name) {
-    const target = $(`details[data-id="${summary}"] summary`) ?? $(`[data-go="group${group}"]`);
-    target?.focus({ preventScroll: true });
+  updateQuotaHistory();
+  if (!active.isConnected) {
+    if (action) $all(action)[index]?.focus({ preventScroll: true });
+    if (name) $(`[name="${name}"]`)?.focus({ preventScroll: true });
+    if (summary && document.activeElement === document.body) {
+      const target = $(`details[data-id="${summary}"] summary`) ?? $(`[data-go="group${group}"]`);
+      target?.focus({ preventScroll: true });
+    }
   }
-  $(".panelBody").scrollTop = scroll;
-  if (rosterTop && $(".roster")) $(".roster").scrollTop = rosterTop;
-  if (prior.config.enabled !== next.config.enabled)
+  if (body !== $(".panelBody")) {
+    $(".panelBody").scrollTop = scroll;
+    if (rosterTop && $(".roster")) $(".roster").scrollTop = rosterTop;
+  }
+  if (prior.config.enabled !== state.config.enabled)
     arrive("pause", { page, group, range, compact });
-  if (prior.tokens !== next.tokens) rollDigits();
+  if (prior.tokens !== state.tokens) rollDigits();
 }
 
 function move(k) {
   if (/^(on|off):\d+$/.test(k)) {
     for (const button of $all('.accountSwitch')) button.disabled = true;
     $('.surface [role="status"]').textContent = 'Updating account…';
+    markup.delete(".panelBody");
     send(k);
     return;
   }
@@ -211,6 +282,7 @@ function move(k) {
     rect: $(".shell").getBoundingClientRect(),
   };
   const narrow = compact && !settings;
+  const oldScope = historyScope();
   if (k === "settings") settings = !settings;
   else if (k === "compact") {
     compact = !compact;
@@ -233,6 +305,12 @@ function move(k) {
       page = 1;
     }
   }
+  if (quotaAccount && (page !== 1 || settings || compact || k.startsWith("group") || k.startsWith("id"))) closeQuotaHistory();
+  const scope = historyScope();
+  if (scope !== oldScope) {
+    chartHistory = null;
+    send(`history:${scope}:${++historyRevision}`);
+  }
   if (narrow !== (compact && !settings)) {
     // Wait for the host resize before measuring the destination of a Pocket morph.
     send(compact && !settings ? "compact" : "expand");
@@ -253,7 +331,14 @@ document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-go]");
   if (b) {
     keyboard = e.detail === 0;
-    move(b.dataset.go);
+    const command = b.dataset.go;
+    if (command.startsWith("quota:")) {
+      const account = Number(command.slice(6));
+      if (account === quotaAccount) closeQuotaHistory();
+      else requestQuotaHistory(account, 7);
+    } else if (command.startsWith("quota-days:")) {
+      if (quotaAccount) requestQuotaHistory(quotaAccount, Number(command.slice(11)));
+    } else move(command);
   }
 });
 document.addEventListener("change", (e) => {
@@ -283,6 +368,8 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener(
   "toggle",
   (e) => {
+    if (!e.target.open && e.target.isConnected && Number(e.target.dataset.id) === quotaAccount)
+      closeQuotaHistory();
     if (e.target.matches("details[open]"))
       sweep(e.target.querySelector("p"), "y", -7, 0, 185);
   },
@@ -297,8 +384,11 @@ window.addEventListener("blur", () => {
     if (!pinned && !document.hasFocus()) send("blur");
   }, 100);
 });
-setInterval(() => {
+function updateAge() {
   const age = $(".check span");
-  if (age) age.textContent = lastCheck();
-}, 5000);
+  if (!age) return;
+  const text = lastCheck();
+  if (age.textContent !== text) age.textContent = text;
+}
+setInterval(updateAge, 5000);
 send("ready");

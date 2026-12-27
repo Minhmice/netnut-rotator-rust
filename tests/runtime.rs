@@ -29,6 +29,9 @@ struct Scenario {
     pending: VecDeque<Value>,
     codex_total: Option<u64>,
     standby_gate: Option<Arc<tokio::sync::Semaphore>>,
+    weekly: std::collections::HashMap<&'static str, Option<u8>>,
+    weekly_on_read: std::collections::HashMap<&'static str, VecDeque<Option<u8>>>,
+    limited: Option<&'static str>,
 }
 
 type Shared = Arc<Mutex<Scenario>>;
@@ -60,16 +63,23 @@ impl Fixture {
                 Json(json!({"connections": connections, "pagination": {"page": 1, "total": connections.len(), "totalPages": 1}}))
             }))
             .route("/api/usage/{id}", get(|State(state): State<Shared>, Path(id): Path<String>| async move {
-                let (remaining, gate) = {
+                let (remaining, weekly, limited, gate) = {
                     let mut state = state.lock().unwrap();
-                    let (_, active, remaining) = *state.accounts.iter().find(|a| a.0 == id).unwrap();
+                    let (key, active, remaining) = *state.accounts.iter().find(|a| a.0 == id).unwrap();
+                    let weekly = state.weekly_on_read.get_mut(key).and_then(VecDeque::pop_front)
+                        .unwrap_or_else(|| state.weekly.get(key).copied().unwrap_or(Some(100)));
+                    let limited = state.limited == Some(key);
                     state.events.push(Event::Quota(id));
-                    (remaining, if active { None } else { state.standby_gate.clone() })
+                    (remaining, weekly, limited, if active { None } else { state.standby_gate.clone() })
                 };
                 if let Some(gate) = gate {
                     gate.acquire().await.unwrap().forget();
                 }
-                Json(json!({"quotas": {"session": {"total": 100, "remaining": remaining}}}))
+                let mut quotas = json!({"session": {"total": 100, "remaining": remaining}});
+                if let Some(weekly) = weekly {
+                    quotas["weekly"] = json!({"total": 100, "remaining": weekly});
+                }
+                (if limited { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::OK }, Json(json!({"quotas": quotas})))
             }))
             .route("/api/providers/{id}", put(|State(state): State<Shared>, Path(id): Path<String>, Json(body): Json<Value>| async move {
                 let mut state = state.lock().unwrap();
@@ -145,6 +155,73 @@ impl Fixture {
     fn events(&self) -> Vec<Event> {
         std::mem::take(&mut self.state.lock().unwrap().events)
     }
+}
+
+#[tokio::test]
+async fn quota_history_records_poll_zero_but_not_rate_limit_zero() {
+    let f = Fixture::start(&[("a", true, 0), ("b", true, 0)], 2).await;
+    f.state.lock().unwrap().limited = Some("b");
+    let runtime = f.runtime();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (published, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let worker = tokio::task::spawn_local(async move {
+                runtime
+                    .run(rx, |s| {
+                        let _ = published.send(s.observed);
+                    })
+                    .await;
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !updates
+                    .recv()
+                    .await
+                    .expect("runtime stopped before observation")
+                {}
+            })
+            .await
+            .unwrap();
+            for account in ["a", "b"] {
+                let (reply, rows) = tokio::sync::oneshot::channel();
+                tx.send(netnut_rotator_rust::runtime::Command::QuotaHistory {
+                    router: f.config.url.clone(),
+                    account: account.into(),
+                    days: 7,
+                    reply: Box::new(move |data| {
+                        let _ = reply.send(data);
+                    }),
+                })
+                .unwrap();
+                let result = tokio::time::timeout(std::time::Duration::from_secs(2), rows)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let result = serde_json::to_value(result).unwrap();
+                if account == "a" {
+                    assert_eq!(result["session"][0][1], 0.0);
+                    assert_eq!(result["weekly"][0][1], 100.0);
+                } else {
+                    assert_eq!(result["session"], json!([]));
+                    assert_eq!(result["weekly"], json!([]));
+                }
+                assert!(result.get("account").is_none());
+            }
+            drop(tx);
+            worker.await.unwrap();
+        })
+        .await;
+    let events = f.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Quota(_)))
+            .count(),
+        2
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::Write(..))));
 }
 
 #[tokio::test]
@@ -626,6 +703,53 @@ async fn activation_requires_unchanged_inventory_after_quota_checks() {
     );
 }
 #[tokio::test]
+async fn weekly_rotation_skips_exhausted_and_unknown_standbys() {
+    let f = Fixture::start(
+        &[
+            ("a", true, 100),
+            ("b", true, 80),
+            ("empty", false, 100),
+            ("unknown", false, 100),
+            ("best", false, 30),
+            ("other", false, 90),
+        ],
+        2,
+    )
+    .await;
+    f.state.lock().unwrap().weekly.extend([
+        ("a", Some(0)),
+        ("empty", Some(0)),
+        ("unknown", None),
+        ("best", Some(95)),
+        ("other", Some(80)),
+    ]);
+    let obs = Pool::default()
+        .run_cycle(&f.client(), &f.journal(), &f.config, None)
+        .await
+        .unwrap();
+    assert_eq!(obs.active, ["b", "best"]);
+    assert!(f.events().contains(&Event::Write("best".into(), true)));
+}
+
+#[tokio::test]
+async fn replacement_rechecks_weekly_before_draining_incumbent() {
+    for latest in [Some(0), None] {
+        let f = Fixture::start(&[("a", true, 0), ("b", true, 80), ("c", false, 90)], 2).await;
+        f.state
+            .lock()
+            .unwrap()
+            .weekly_on_read
+            .insert("c", VecDeque::from([Some(100), latest]));
+        let obs = Pool::default()
+            .run_cycle(&f.client(), &f.journal(), &f.config, None)
+            .await
+            .unwrap();
+        assert_eq!(obs.active, ["a", "b"]);
+        assert!(!f.events().iter().any(|e| matches!(e, Event::Write(..))));
+    }
+}
+
+#[tokio::test]
 async fn replacement_respects_manual_and_automatic_limits_below_eight() {
     for auto in [false, true] {
         let mut fixture =
@@ -863,6 +987,31 @@ async fn stale_intent_cannot_enable_a_depleted_standby() {
             .any(|e| matches!(e, Event::Write(..)))
     );
     assert!(journal.intent().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn recovered_fill_never_enables_standby_without_weekly_capacity() {
+    for weekly in [Some(0), None] {
+        let f = Fixture::start(&[("a", true, 80), ("b", false, 100)], 2).await;
+        f.state.lock().unwrap().weekly.insert("b", weekly);
+        let journal = f.journal();
+        journal
+            .begin(&netnut_rotator_rust::journal::Intent {
+                old: None,
+                new: Some("b".into()),
+                threshold: Some(7),
+                confirmed: false,
+                boosted: false,
+            })
+            .unwrap();
+        let obs = Pool::default()
+            .run_cycle(&f.client(), &journal, &f.config, None)
+            .await
+            .unwrap();
+        assert_eq!(obs.active, ["a"]);
+        assert!(!f.events().iter().any(|e| matches!(e, Event::Write(..))));
+        assert!(journal.intent().unwrap().is_none());
+    }
 }
 
 #[tokio::test]

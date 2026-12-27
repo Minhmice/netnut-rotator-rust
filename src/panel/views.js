@@ -61,18 +61,21 @@ function panelCompact(v) {
 
 function matrix(v = state.tokens) {
   let x = 2,
-    dots = "";
+    glyphs = "";
   for (const digit of panelCompact(v)) {
     const w = digit === "." ? 1 : 5;
+    let lit = "", unlit = "";
     for (let y = 0; y < 7; y++) {
       for (let i = 0; i < w; i++) {
-        const ink = panelFont[digit][y] & (1 << (w - i - 1));
-        dots += `<circle cx="${x + i * 5}" cy="${2 + y * 5}" r="1.87" fill="${ink ? "#f6f5f2" : "#303237"}"/>`;
+        const dot = `M${x + i * 5} ${2 + y * 5}m-1.87 0a1.87 1.87 0 1 0 3.74 0a1.87 1.87 0 1 0-3.74 0z`;
+        if (panelFont[digit][y] & (1 << (w - i - 1))) lit += dot;
+        else unlit += dot;
       }
     }
+    glyphs += `<g><path fill="#303237" d="${unlit}"/><path fill="#f6f5f2" d="${lit}"/></g>`;
     x += (w + 1) * 5;
   }
-  return `<svg class="matrix" viewBox="0 0 ${x - 7} 34" role="img" aria-label="${Number.isFinite(v) ? `${v.toLocaleString()} tokens` : "Tokens unavailable"}">${dots}</svg>`;
+  return `<svg class="matrix" viewBox="0 0 ${x - 7} 34" role="img" aria-label="${Number.isFinite(v) ? `${v.toLocaleString()} tokens` : "Tokens unavailable"}">${glyphs}</svg>`;
 }
 
 function panelPattern(id, rows, h = 8, color = "var(--fire)") {
@@ -84,8 +87,8 @@ function panelPattern(id, rows, h = 8, color = "var(--fire)") {
   return `<pattern id="${id}" width="8" height="${h}" patternUnits="userSpaceOnUse" shape-rendering="crispEdges"><path d="${d}" transform="scale(2)" style="fill:${color}"/></pattern>`;
 }
 
-// Approved four-column FillPattern masks for base, rim and interactive boost.
-function panelGlow() {
+// Isolate the patterned glow in reusable images rather than compositing live SVG layers.
+function setupPanelGlow(style) {
   const layers = [
     [
       "",
@@ -103,24 +106,28 @@ function panelGlow() {
       ["0000", "1000", "1040", "5040", "5050", "5258", "7a5a", "fafa", "ffff"],
     ],
   ];
-  let defs = "",
-    body = "";
-  for (const [suffix, radius, masks] of layers) {
-    body += suffix === "-rim" ? '<g mask="url(#panel-rim-mask)">' : "<g>";
-    masks.forEach((rows, i) => {
-      const id = `panel-card${suffix}-${i}`;
-      const r = radius * (1 - (i * 0.92) / 9);
-      const motion =
-        suffix === "-boost"
-          ? ` class="dcn-card-boost" style="--dcn-in:${208 - i * 26}ms;--dcn-out:${i * 26}ms"`
-          : "";
-      defs += panelPattern(id, rows);
-      body += `<ellipse${motion} cx="100%" cy="0%" rx="${r}" ry="${r}" fill="url(#${id})"/>`;
-    });
-    body += "</g>";
+  function image(active) {
+    let defs = "",
+      body = "";
+    for (const [suffix, radius, masks] of layers) {
+      if (suffix === "-boost" && !active) continue;
+      body += suffix === "-rim" ? '<g mask="url(#rim)">' : "<g>";
+      masks.forEach((rows, i) => {
+        if (rows === "0000") return;
+        const id = `glow${suffix}-${i}`;
+        const r = radius * (1 - (i * 0.92) / 9);
+        defs += panelPattern(id, rows, 8, "#ff6026");
+        body += `<ellipse cx="100%" cy="0%" rx="${r}" ry="${r}" fill="url(#${id})"/>`;
+      });
+      body += "</g>";
+    }
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges"><defs>${defs}<mask id="rim"><rect width="100%" height="100%" rx="18" fill="none" stroke="white" stroke-width="4"/></mask></defs>${body}</svg>`;
+    return `url(data:image/svg+xml,${encodeURIComponent(svg).replaceAll("(", "%28").replaceAll(")", "%29")})`;
   }
-  return `<svg aria-hidden="true" class="pointer-events-none absolute inset-0 -z-10 size-full" shape-rendering="crispEdges"><defs>${defs}<mask id="panel-rim-mask"><rect width="100%" height="100%" rx="18" fill="none" stroke="white" stroke-width="4"/></mask></defs>${body}</svg>`;
+  style.setProperty("--glow-idle", image(false));
+  style.setProperty("--glow-active", image(true));
 }
+const panelGlow = () => '<span class="dcn-glow" aria-hidden="true"></span>';
 
 const panelTabs = (items, selected, key) =>
   `<div class="views">${items.map((label, i) => `<button data-go="${key}${i}" aria-pressed="${selected === i}">${label}</button>`).join("")}</div>`;
@@ -167,22 +174,23 @@ function panelHistory(full, now) {
     step = day ? 3600 : 60;
   const values = new Array(duration / step).fill(null);
   let peak = null;
-  for (const [t, v] of state.activity.samples) {
+  for (const sample of chartHistory?.samples ?? []) {
+    const [t, v] = sample;
     if (t < start || t > now || !Number.isFinite(v)) continue;
     const i = Math.min(values.length - 1, Math.floor((t - start) / step));
     if (
       values[i] == null ||
-      v > values[i].v ||
-      (v === values[i].v && t > values[i].t)
+      v > values[i][1] ||
+      (v === values[i][1] && t > values[i][0])
     )
-      values[i] = { t, v };
+      values[i] = sample;
     peak = Math.max(peak ?? 0, v);
   }
   return { start, step, values, peak, duration };
 }
 
-function panelChart(full, history, limit) {
-  const { values, peak, duration, start, step } = history;
+function panelDrawing(full, history, limit) {
+  const { values, peak, duration, start } = history;
   const h = full ? 110 : 82,
     w = 364,
     dx = w / values.length;
@@ -207,7 +215,7 @@ function panelChart(full, history, limit) {
   if (full) {
     values.forEach((sample, i) => {
       if (!sample) return;
-      const { v } = sample,
+      const [, v] = sample,
         x = i * dx,
         bw = dx * 0.72,
         hot = limit != null && v > limit;
@@ -233,31 +241,45 @@ function panelChart(full, history, limit) {
       }
       areas += isolated;
       isolated = "";
-      last = ((sample.t - start) * w) / duration;
+      last = ((sample[0] - start) * w) / duration;
+      const height = y(sample[1]);
       if (!d) first = last;
-      d += `${d ? "L" : "M"}${last} ${y(sample.v)}`;
+      d += `${d ? "L" : "M"}${last} ${height}`;
       if (!values[i - 1] && !values[i + 1])
-        isolated = `<circle cx="${last}" cy="${y(sample.v)}" r="2" fill="#ff763d"/>`;
-      tip = `<circle class="tip" cx="${last}" cy="${y(sample.v)}" r="3" fill="#ffb28b"/>`;
+        isolated = `<circle cx="${last}" cy="${height}" r="2" fill="#ff763d"/>`;
+      tip = `<circle class="tip" cx="${last}" cy="${height}" r="3" fill="#ffb28b"/>`;
     });
     flush();
     s += areas + tip;
   }
-  const samples = values.map((sample) =>
-    sample ? [sample.t, sample.v] : null,
-  );
-  const label = `Codex RPM over ${duration === 3600 ? "60 minutes" : "24 hours"}${peak == null ? ": no samples available" : ""}`;
-  return `<span class="reveal" data-scrub='${JSON.stringify(samples)}' data-start="${start}" data-step="${step}" data-top="${top}" data-columns="${full}"><svg role="img" aria-label="${label}" class="chart" viewBox="0 0 364 ${h + 1}">${s}</svg><span class="scrub" hidden><i class="hair"></i><span class="cursorLabel"></span></span></span>`;
+  return { html: s, top };
 }
 
-// Bind as the controller's delegated pointermove handler; use the rendered snapshot.
+const chartLabel = ({duration, peak}) => `Codex RPM over ${duration === 3600 ? "60 minutes" : "24 hours"}${peak == null ? ": no samples available" : ""}`;
+const scrubMarkup = '<span class="scrub" hidden><i class="hair"></i><span class="cursorLabel"></span></span>';
+
+function overviewChart(history) {
+  const { html, top } = panelDrawing(false, history, null);
+  return `<span class="reveal" data-scrub='${JSON.stringify(history.values)}' data-start="${history.start}" data-step="${history.step}" data-top="${top}"><svg role="img" aria-label="${chartLabel(history)}" class="chart" viewBox="0 0 364 83">${html}</svg>${scrubMarkup}</span>`;
+}
+
+// Use the visible chart's data and keep the hover marker current through a poll.
 function chartScrub(event) {
   const box = event.target.closest("[data-scrub]");
   if (!box) return;
   const { left, width } = box.getBoundingClientRect();
   if (width <= 0) return;
+  scrubAt(box, Math.min(1, Math.max(0, (event.clientX - left) / width)));
+  if (!box.onpointerleave)
+    box.onpointerleave = () => {
+      box.scrubRatio = null;
+      box.querySelector(".scrub").hidden = true;
+    };
+}
+
+function scrubAt(box, ratio) {
   const values = (box.samples ??= JSON.parse(box.dataset.scrub));
-  const ratio = Math.min(1, Math.max(0, (event.clientX - left) / width));
+  box.scrubRatio = ratio;
   const i = Math.min(values.length - 1, Math.floor(ratio * values.length));
   const start = Number(box.dataset.start),
     step = Number(box.dataset.step);
@@ -279,10 +301,6 @@ function chartScrub(event) {
   );
   label.style.left = `clamp(0px, calc(${pos * 100}% - 53px), 100% - 108px)`;
   label.textContent = `${panelTime(sample?.[0] ?? start + i * step, step === 3600)} · ${sample ? `${sample[1]} RPM` : "No sample"}`;
-  if (!box.onpointerleave)
-    box.onpointerleave = () => {
-      marker.hidden = true;
-    };
 }
 
 function overview() {
@@ -292,7 +310,7 @@ function overview() {
   const max = state.config.auto ? state.config.max_slots : state.config.target,
     standby = ready.length + waiting.length + unknown.length;
   const freshness = panelFreshness();
-  return `<div data-slot="card" data-glow="top-right" class="numbers dcn-card" style="border-radius:18px">${panelGlow()}<div class="split"><div><div class="tlabel">Codex tokens today</div>${matrix()}</div><div class="rate"><b>${panelNumber(state.rpm)} <small>RPM</small></b><div class="sub">${freshness || panelPending()}</div></div></div><button class="graphButton" data-go="page2" aria-label="Open Pulse">${panelChart(false, history, null)}<span class="axis"><span>${panelTime(history.start)}</span><span class="flex">Last hour · ${history.peak == null ? "No samples" : `Peak ${history.peak} RPM`} ${icon("next", 12)}</span></span></button></div><div class="summary"><button data-go="page1">${panelTicks(8, 39, active.length, true)}<span><b>${panelCount(active.length)} active</b><small>${max} ${state.config.auto ? "max slots" : "target"}</small></span>${icon("next", 14)}</button><div class="divider"></div><button data-go="page3">${panelTicks(60, 39, standby ? Math.round((60 * ready.length) / standby) : 0)}<span><b>${panelCount(ready.length)} ready</b><small>${panelCount(waiting.length)} waiting</small></span>${icon("next", 14)}</button></div><div class="surface"><div class="sectionTop"><h2>Session quota</h2><button data-go="page1">All accounts ${icon("next", 13)}</button></div>${active.length ? active.map((a) => panelStat(a, now)).join("") : panelEmpty(state.observed ? "No active accounts" : "Account data unavailable")}</div>`;
+  return `<div data-slot="card" data-glow="top-right" class="numbers dcn-card" style="border-radius:18px">${panelGlow()}<div class="split"><div><div class="tlabel">Codex tokens today</div>${matrix()}</div><div class="rate"><b>${panelNumber(state.rpm)} <small>RPM</small></b><div class="sub">${freshness || panelPending()}</div></div></div><button class="graphButton" data-go="page2" aria-label="Open Pulse">${overviewChart(history)}<span class="axis"><span>${panelTime(history.start)}</span><span class="flex">Last hour · ${history.peak == null ? "No samples" : `Peak ${history.peak} RPM`} ${icon("next", 12)}</span></span></button></div><div class="summary"><button data-go="page1">${panelTicks(8, 39, active.length, true)}<span><b>${panelCount(active.length)} active</b><small>${max} ${state.config.auto ? "max slots" : "target"}</small></span>${icon("next", 14)}</button><div class="divider"></div><button data-go="page3">${panelTicks(60, 39, standby ? Math.round((60 * ready.length) / standby) : 0)}<span><b>${panelCount(ready.length)} ready</b><small>${panelCount(waiting.length)} waiting</small></span>${icon("next", 14)}</button></div><div class="surface"><div class="sectionTop"><h2>Session quota</h2><button data-go="page1">All accounts ${icon("next", 13)}</button></div>${active.length ? active.map((a) => panelStat(a, now)).join("") : panelEmpty(state.observed ? "No active accounts" : "Account data unavailable")}</div>`;
 }
 
 function pocket() {
@@ -300,6 +318,25 @@ function pocket() {
     now = panelNow();
   const freshness = panelFreshness();
   return `<div data-slot="card" data-glow="top-right" class="surface dcn-card" style="border-radius:18px">${panelGlow()}<div class="split top"><button data-go="page0">${matrix()}<small>Codex today${freshness ? ` · ${freshness}` : ""}</small></button><button class="mono" data-go="page2">${panelNumber(state.rpm)} RPM</button></div><div class="split modes"><div class="flex"><button data-go="page1">${panelCount(active.length)} active</button><button data-go="page3" class="accent">${panelCount(ready.length)} ready</button></div><small>Reset in</small></div>${active.length ? active.map((a) => panelStat(a, now, true)).join("") : panelEmpty(state.observed ? "No active accounts" : "Account data unavailable")}</div>`;
+}
+
+function quotaHistoryView(data, days, account) {
+  const tabs = [[1, "24h"], [7, "7 days"], [30, "30 days"]].map(([value, label]) =>
+    `<button data-go="quota-days:${value}" aria-pressed="${days === value}">${label}</button>`).join("");
+  const chart = (label, points) => {
+    if (!points.length) return `<figure><figcaption>${label}</figcaption><p class="hint">No samples in this range</p></figure>`;
+    let path = "", dots = "";
+    const x = at => (5 + (at - data.start) / Math.max(1, data.end - data.start) * 286).toFixed(2);
+    const y = percent => (5 + (100 - percent) * .6).toFixed(2);
+    for (const [index, [at, percent, gap]] of points.entries()) {
+      path += `${gap || index === 0 ? "M" : "L"}${x(at)} ${y(percent)}`;
+      if ((gap || index === 0) && (points[index+1]?.[2] ?? true)) dots += `<circle cx="${x(at)}" cy="${y(percent)}" r="2"/>`;
+    }
+    const last = points.at(-1);
+    return `<figure><figcaption>${label}<span>${panelPct(last[1])} last recorded</span></figcaption><div class="quotaPlot"><div aria-hidden="true"><span>100%</span><span>0%</span></div><svg viewBox="0 0 296 70" role="img" aria-label="${label} remaining, 0 to 100 percent; last recorded ${panelPct(last[1])}"><path class="quotaGrid" d="M5 5H291M5 35H291M5 65H291"/><path class="quotaLine" d="${path}"/>${dots}</svg></div></figure>`;
+  };
+  const format = at => new Date(at * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", ...(days === 1 && {hour: "numeric", minute: "2-digit"}) });
+  return `<section class="quotaHistory" id="quota-history-${account}" aria-label="Quota history for account ${pad(account)}"><div class="views" role="group" aria-label="Quota history range">${tabs}</div>${data === undefined ? '<p role="status">Loading quota history…</p>' : data === null ? '<p role="status">Quota history unavailable</p>' : `${chart("5h", data.session)}${chart("Weekly", data.weekly)}<div class="axis"><span>${format(data.start)}</span><span>${format(data.end)}</span></div>`}</section>`;
 }
 
 function roster() {
@@ -330,7 +367,7 @@ function roster() {
           : `Last checked ${panelAge(Math.max(0, now - a.checked_at))} ago`;
       const busy = state.switching || state.checking || !state.observed || !state.connected || state.stale;
       const control = `<button class="accountSwitch" role="switch" aria-label="Account ${pad(a.id)}" aria-checked="${a.active}" data-go="${a.active ? 'off' : 'on'}:${a.id}" ${busy ? 'disabled' : ''}></button>`;
-      return `<div class="accountRow">${control}<details data-id="${a.id}"${focusAccount === a.id ? " open" : ""}><summary>${panelRing(a.id, v)}<div><b>Account ${pad(a.id)}</b><small>${a.blocked ? (a.active ? "Off not confirmed" : "Off · manual") : t === panelDash ? "Reset time unavailable" : t === "Due" ? "Reset due" : `Resets in ${t}`}</small></div><strong class="${panelLow(v) ? "warn" : ""}">${panelPct(v)}</strong>${icon("next", 14)}</summary><p>${a.blocked ? "Excluded from automatic rotation" : a.fault ? "Last quota check failed" : descriptions[selected]}${threshold}<br>${checked}${forecastLabel(a,now) ? `<br>${forecastLabel(a,now)}` : ""}</p><label class="setting">Priority<select name="priority:${a.id}" ${busy ? "disabled":""}>${[[1,"High"],[0,"Normal"],[-1,"Reserve"]].map(([rank,label])=>`<option value="${rank}" ${rank===(a.rank??0)?"selected":""}>${label}</option>`).join("")}</select></label></details></div>`;
+      return `<div class="accountRow">${control}<details data-id="${a.id}"${focusAccount === a.id ? " open" : ""}><summary>${panelRing(a.id, v)}<div><b>Account ${pad(a.id)}</b><small>${a.blocked ? (a.active ? "Off not confirmed" : "Off · manual") : t === panelDash ? "Reset time unavailable" : t === "Due" ? "Reset due" : `Resets in ${t}`}</small></div><strong class="${panelLow(v) ? "warn" : ""}">${panelPct(v)}</strong>${icon("next", 14)}</summary><p>${a.blocked ? "Excluded from automatic rotation" : a.fault ? "Last quota check failed" : descriptions[selected]}${threshold}<br>${checked}${forecastLabel(a,now) ? `<br>${forecastLabel(a,now)}` : ""}</p><label class="setting">Priority<select name="priority:${a.id}" ${busy ? "disabled":""}>${[[1,"High"],[0,"Normal"],[-1,"Reserve"]].map(([rank,label])=>`<option value="${rank}" ${rank===(a.rank??0)?"selected":""}>${label}</option>`).join("")}</select></label><button class="link quotaToggle" data-go="quota:${a.id}" aria-expanded="false">Quota history</button></details></div>`;
     })
     .join("");
   const freshness = panelFreshness();
@@ -343,19 +380,66 @@ function roster() {
   )}<div class="roster">${rows || panelEmpty(state.observed ? `No ${panelGroupNames[selected].toLowerCase()} accounts` : "Account data unavailable")}</div><div role="status">${panelEmpty(state.notice || freshness || hints[selected])}</div></div>`;
 }
 
-function pulse() {
-  const now = panelNow(),
-    history = panelHistory(true, now),
-    active = groups()[0].length;
+const pulseMarkup = `<div class="surface" data-pulse><div class="sheetHead"><h2>Codex activity</h2>${panelTabs(["1h", "24h"], 0, "range")}</div>
+  <div class="split"><div><b class="big"></b> RPM</div><div class="warn"></div></div>
+  <div class="plot" style="margin-top:14px"><span class="reveal" data-scrub data-columns="true"><svg role="img" class="chart" viewBox="0 0 364 111"></svg>${scrubMarkup}</span></div>
+  <div class="axis"><span></span><span></span><span></span></div>
+  <div class="trio"><div><small>Peak RPM</small><b></b></div><div><small>Pending</small><b></b></div><div><small>Tokens today</small><b></b></div></div>
+  <p class="hint" data-freshness hidden></p><div class="events"><div class="split"><b>Rotation · 7 days</b><small></small></div><div data-timeline></div></div></div>`;
+
+function updatePulse(panel) {
+  const now = panelNow(), history = panelHistory(true, now);
+  let active = 0;
+  for (const account of state.accounts) if (account.active) active++;
   const limit = state.observed ? active * state.config.rpm_per_slot : null;
-  const timeline = (state.timeline ?? []).map(([at,kind,id,why]) =>
-    `<div class="split"><time>${panelTime(at,true)}</time><span>${id ? 'A'+pad(id)+' · ' : ''}${safeText(kind)}</span><small>${safeText(why)}</small></div>`).join('');
-  const events = state.activity.changes
-    .filter(([t]) => t >= history.start && t <= now)
-    .sort((a, b) => b[0] - a[0]);
-  const time = (t) => panelTime(t, range === 1);
+  const time = t => panelTime(t, range === 1);
+  const text = (node, value) => {
+    const next = String(value);
+    if (node.textContent !== next) node.textContent = next;
+  };
+  for (const button of panel.querySelectorAll(".views button")) {
+    const pressed = String(button.dataset.go === `range${range}`);
+    if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
+  }
+  text(panel.querySelector(".big"), panelNumber(state.rpm));
+  text(panel.querySelector(".warn"), limit == null ? "Capacity unavailable" : `${limit} RPM · ${active} × ${state.config.rpm_per_slot}`);
+  panel.querySelectorAll(".axis span").forEach((node, i) => text(node, time(history.start + i * history.duration / 2)));
+  const totals = [panelNumber(history.peak), panelNumber(state.pending), panelCompact(state.tokens)];
+  panel.querySelectorAll(".trio b").forEach((node, i) => text(node, totals[i]));
   const freshness = panelFreshness();
-  return `<div class="surface"><div class="sheetHead"><h2>Codex activity</h2>${panelTabs(["1h", "24h"], range, "range")}</div><div class="split"><div><b class="big">${panelNumber(state.rpm)}</b> RPM</div><div class="warn">${limit == null ? "Capacity unavailable" : `${limit} RPM · ${active} × ${state.config.rpm_per_slot}`}</div></div><div class="plot" style="margin-top:14px">${panelChart(true, history, limit)}</div><div class="axis"><span>${time(history.start)}</span><span>${time(now - history.duration / 2)}</span><span>${time(now)}</span></div><div class="trio"><div><small>Peak RPM</small><b>${panelNumber(history.peak)}</b></div><div><small>Pending</small><b>${panelNumber(state.pending)}</b></div><div><small>Tokens today</small><b>${panelCompact(state.tokens)}</b></div></div>${freshness ? panelEmpty(freshness) : ""}<div class="events"><div class="split"><b>Rotation · 7 days</b><small>${state.config.enabled ? state.config.auto ? safeText(state.scale || "Waiting for RPM") : "Manual target" : "Paused"}</small></div>${state.history_error ? panelEmpty("Activity storage unavailable") : ""}${timeline || (events.length ? events.map(([t, from, to]) => `<div class="split"><span class="flex"><time>${time(t)}</time><i class="dot accent"></i>${to > from ? "Scaled up" : to < from ? "Scaled down" : "Rotated"}</span><b>${from} to ${to}</b></div>`).join("") : panelEmpty("No recent changes"))}</div></div>`;
+  const hint = panel.querySelector("[data-freshness]");
+  hint.hidden = !freshness;
+  text(hint, freshness);
+  text(panel.querySelector(".events small"), state.config.enabled ? state.config.auto ? state.scale || "Waiting for RPM" : "Manual target" : "Paused");
+
+  const box = panel.querySelector("[data-scrub]"), prior = box.samples;
+  if (!prior || box.limit !== limit || history.values.length !== prior.length ||
+      history.values.some((sample, i) => sample?.[1] !== prior[i]?.[1])) {
+    const { html, top } = panelDrawing(true, history, limit);
+    const svg = box.querySelector("svg");
+    svg.innerHTML = html;
+    svg.setAttribute("aria-label", chartLabel(history));
+    box.dataset.top = top;
+    box.limit = limit;
+  }
+  box.samples = history.values;
+  box.dataset.start = history.start;
+  box.dataset.step = history.step;
+  if (box.scrubRatio != null) scrubAt(box, box.scrubRatio);
+
+  const timeline = (chartHistory?.timeline ?? []).map(([at, kind, id, why]) =>
+    `<div class="split"><time>${panelTime(at, true)}</time><span>${id ? 'A'+pad(id)+' · ' : ''}${safeText(kind)}</span><small>${safeText(why)}</small></div>`).join('');
+  const events = !timeline && (chartHistory?.changes ?? [])
+    .filter(([t]) => t >= history.start && t <= now)
+    .sort((a, b) => b[0] - a[0])
+    .map(([t, from, to]) => `<div class="split"><span class="flex"><time>${time(t)}</time><i class="dot accent"></i>${to > from ? "Scaled up" : to < from ? "Scaled down" : "Rotated"}</span><b>${from} to ${to}</b></div>`).join('');
+  const rows = panel.querySelector("[data-timeline]");
+  const html = (state.history_error ? panelEmpty("Activity storage unavailable") : "") +
+    (timeline || events || panelEmpty("No recent changes"));
+  if (rows.markup !== html) {
+    rows.innerHTML = html;
+    rows.markup = html;
+  }
 }
 
 function orbit() {

@@ -1,5 +1,5 @@
 use crate::{
-    rotation::{Account, Quota},
+    rotation::{Account, Quota, QuotaWindow},
     usage::UsageSample,
 };
 use reqwest::{
@@ -54,6 +54,7 @@ pub struct RouterClient {
     password: String,
     cookie: Mutex<Option<HeaderValue>>,
     inventory: Mutex<HashMap<String, bool>>,
+    readings: std::sync::Mutex<Option<Vec<crate::journal::quota_history::Reading>>>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +97,7 @@ impl RouterClient {
             password: password.to_owned(),
             cookie: Mutex::new(None),
             inventory: Mutex::new(HashMap::new()),
+            readings: std::sync::Mutex::new(None),
         })
     }
 
@@ -252,20 +254,51 @@ impl RouterClient {
         unreachable!()
     }
 
+    pub(crate) fn capture_quotas(&mut self) {
+        *self.readings.get_mut().unwrap() = Some(Vec::new());
+    }
+
+    pub(crate) fn take_readings(&mut self) -> Vec<crate::journal::quota_history::Reading> {
+        self.readings
+            .get_mut()
+            .unwrap()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     pub async fn quota(&self, id: &str) -> Quota {
         if !self.inventory.lock().await.contains_key(id) {
             return Quota::Unknown;
         }
+        let (quota, limited) = self.read_quota(id).await;
+        if let Some(readings) = self.readings.lock().unwrap().as_mut() {
+            readings.push(crate::journal::quota_history::Reading {
+                account: id.to_owned(),
+                at: crate::engine::now_ms() / 1000,
+                quota: if limited { Quota::Unknown } else { quota },
+            });
+        }
+        quota
+    }
+
+    async fn read_quota(&self, id: &str) -> (Quota, bool) {
         let mut url = self.endpoint(&["api", "usage", id]);
         url.query_pairs_mut().append_pair("force", "1");
         let Ok(response) = self.request(Method::GET, url, None).await else {
-            return Quota::Unknown;
+            return (Quota::Unknown, false);
         };
-        match response.status() {
-            StatusCode::TOO_MANY_REQUESTS => Quota::Known {
-                percent: 0.0,
-                reset_at: None,
-            },
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            return (
+                Quota::Known {
+                    percent: 0.0,
+                    reset_at: None,
+                    weekly: None,
+                },
+                true,
+            );
+        }
+        let quota = match response.status() {
             StatusCode::UNAUTHORIZED => {
                 // A generic dashboard 401 or a transient refresh failure is not an account fault.
                 if let Ok(body) = response.json::<Value>().await
@@ -275,9 +308,10 @@ impl RouterClient {
                         )
                     })
                 {
-                    return Quota::AccountFault;
+                    Quota::AccountFault
+                } else {
+                    Quota::Unknown
                 }
-                Quota::Unknown
             }
             status if status.is_success() => response
                 .json::<QuotaResponse>()
@@ -286,7 +320,8 @@ impl RouterClient {
                 .and_then(parse_quota)
                 .unwrap_or(Quota::Unknown),
             _ => Quota::Unknown,
-        }
+        };
+        (quota, false)
     }
 
     pub async fn usage(&self) -> Result<UsageSample, RouterError> {
@@ -363,12 +398,15 @@ struct QuotaResponse {
 
 #[derive(Deserialize)]
 struct Quotas {
-    session: Session,
+    #[serde(default)]
+    session: Value,
+    #[serde(default)]
+    weekly: Value,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Session {
+struct WindowResponse {
     total: f64,
     remaining: Option<f64>,
     #[serde(default)]
@@ -381,17 +419,29 @@ fn parse_quota(body: QuotaResponse) -> Option<Quota> {
     if body.error.is_some_and(|s| !s.is_empty()) || body.message.is_some_and(|s| !s.is_empty()) {
         return None;
     }
-    let session = body.quotas.session;
-    let total = session.total;
-    let remaining = session
+    let weekly = parse_window(body.quotas.weekly);
+    match parse_window(body.quotas.session) {
+        Some(QuotaWindow { percent, reset_at }) => Some(Quota::Known {
+            percent,
+            reset_at,
+            weekly,
+        }),
+        None => weekly.map(Quota::WeeklyOnly),
+    }
+}
+
+fn parse_window(value: Value) -> Option<QuotaWindow> {
+    let window: WindowResponse = serde_json::from_value(value).ok()?;
+    let total = window.total;
+    let remaining = window
         .remaining
-        .or_else(|| Some(total - session.used.as_f64()?))?;
-    if total <= 0.0 || !(0.0..=total).contains(&remaining) {
+        .or_else(|| Some(total - window.used.as_f64()?))?;
+    if !total.is_finite() || total <= 0.0 || !(0.0..=total).contains(&remaining) {
         return None;
     }
-    Some(Quota::Known {
+    Some(QuotaWindow {
         percent: remaining / total * 100.0,
-        reset_at: parse_reset(&session.reset_at),
+        reset_at: parse_reset(&window.reset_at),
     })
 }
 

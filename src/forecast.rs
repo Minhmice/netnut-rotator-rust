@@ -69,8 +69,12 @@ impl Forecast {
         });
         let mut estimates = HashMap::new();
         for account in accounts.iter().filter(|account| account.active) {
-            let (Some(at), Quota::Known { percent, reset_at }) =
-                (account.checked_at, account.quota)
+            let (
+                Some(at),
+                Quota::Known {
+                    percent, reset_at, ..
+                },
+            ) = (account.checked_at, account.quota)
             else {
                 self.histories.remove(&account.id);
                 continue;
@@ -134,6 +138,7 @@ mod tests {
             quota: Quota::Known {
                 percent,
                 reset_at: None,
+                weekly: None,
             },
             ready: false,
             threshold: Some(20),
@@ -191,6 +196,7 @@ mod tests {
             view.quota = Quota::Known {
                 percent,
                 reset_at: Some(reset),
+                weekly: None,
             };
             assert!(forecast.update(&[view], at).is_empty());
         }
@@ -198,6 +204,7 @@ mod tests {
         view.quota = Quota::Known {
             percent: 25.0,
             reset_at: Some(2000),
+            weekly: None,
         };
         assert_eq!(forecast.update(&[view], 400)["a"], 300);
     }

@@ -62,29 +62,72 @@ impl Labels {
                 }
             };
             let (percent, reset_at) = match a.quota {
-                Quota::Known { percent, reset_at } if (0.0..=100.0).contains(&percent) => (Some((percent * 10.0).round()/10.0), reset_at),
+                Quota::Known { percent, reset_at, .. } if (0.0..=100.0).contains(&percent) => (Some((percent * 10.0).round()/10.0), reset_at),
                 _ => (None,None),
             };
             json!({"id":id,"active":a.active,"blocked":s.blocked.contains(&a.id),"ready":!s.blocked.contains(&a.id) && s.observed && a.ready,"threshold":a.threshold,
                 "rank":s.ranks.get(&a.id).copied().unwrap_or(0),"eta":s.estimates.get(&a.id),
                 "checked_at":a.checked_at,"percent":percent,"reset_at":reset_at,"fault":a.quota == Quota::AccountFault})
         }).collect();
-        let timeline: Vec<_> = s
-            .timeline
-            .iter()
-            .map(|event| {
-                let number = event.account.as_ref().and_then(|id| self.numbers.get(id));
-                json!([event.at, event.kind, number, event.reason])
-            })
-            .collect();
         json!({"accounts":accounts,"connected":s.connected,"observed":s.observed,"stale":s.stale,
-            "timeline":timeline,"scale":s.scale,"mask":s.mask,
+            "scale":s.scale,"mask":s.mask,
             "switching":s.switching,"notice":s.account_notice,
             "tokens":s.codex_tokens,"rpm":s.codex_rpm,"pending":s.pending,"desired":s.desired,
-            "activity":s.activity.as_ref(),"history_error":s.history_error,"reason":s.reason,"checking":s.checking,
+            "history_error":s.history_error,"reason":s.reason,"checking":s.checking,
             "updated_at":s.updated_at,"config":{"enabled":cfg.enabled,"auto":cfg.auto,"target":cfg.target,
             "min_slots":cfg.min_slots,"max_slots":cfg.max_slots,"interval":cfg.interval,"standby_interval":cfg.standby_interval,
             "rpm_per_slot":cfg.rpm_per_slot,"autostart":cfg.autostart}})
+    }
+
+    fn history(&self, s: &Status, scope: HistoryScope, revision: u32) -> Option<String> {
+        let (name, seconds, pulse) = match scope {
+            HistoryScope::None => return None,
+            HistoryScope::Overview => ("overview", 3600, false),
+            HistoryScope::Hour => ("hour", 3600, true),
+            HistoryScope::Day => ("day", 86400, true),
+        };
+        let cutoff = crate::desktop::unix_now().saturating_sub(seconds + 5);
+        let samples =
+            &s.activity.samples[s.activity.samples.partition_point(|(at, _)| *at < cutoff)..];
+        let timeline: Vec<_> = if pulse {
+            s.timeline
+                .iter()
+                .map(|event| {
+                    let number = event.account.as_ref().and_then(|id| self.numbers.get(id));
+                    (event.at, &event.kind, number, &event.reason)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let changes = if pulse && timeline.is_empty() {
+            &s.activity.changes[..]
+        } else {
+            &[]
+        };
+        Some(json!({"scope":name,"revision":revision,"samples":samples,"changes":changes,"timeline":timeline}).to_string())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistoryScope {
+    None,
+    Overview,
+    Hour,
+    Day,
+}
+
+impl HistoryScope {
+    pub(super) fn from_request(request: &str) -> Option<(Self, u32)> {
+        let (scope, revision) = request.strip_prefix("history:")?.split_once(':')?;
+        let scope = match scope {
+            "none" => Self::None,
+            "overview" => Self::Overview,
+            "hour" => Self::Hour,
+            "day" => Self::Day,
+            _ => return None,
+        };
+        Some((scope, revision.parse().ok()?))
     }
 }
 
@@ -177,6 +220,10 @@ pub(super) struct Panel {
     anchor: Rect,
     labels: Labels,
     ready: bool,
+    snapshot: String,
+    history_scope: HistoryScope,
+    history_revision: u32,
+    history: Option<String>,
 }
 
 impl Panel {
@@ -273,6 +320,10 @@ impl Panel {
             anchor,
             labels: Labels::default(),
             ready: false,
+            snapshot: String::new(),
+            history_scope: HistoryScope::None,
+            history_revision: 0,
+            history: None,
         })
     }
     pub fn id(&self) -> WindowId {
@@ -340,11 +391,19 @@ impl Panel {
             return;
         }
         self.ready = true;
-        let data = self.labels.snapshot(status);
+        self.snapshot = self.labels.snapshot(status).to_string();
+        if !compact {
+            self.history_scope = HistoryScope::Overview;
+        }
+        self.history = self
+            .labels
+            .history(status, self.history_scope, self.history_revision);
         let _ = self.view.evaluate_script(&format!(
-            "receive({data},{compact},{},{})",
+            "receive({},{compact},{},{},{})",
+            self.snapshot,
             cfg!(windows),
-            self.pinned
+            self.pinned,
+            self.history.as_deref().unwrap_or("null")
         ));
         self.window.set_visible(true);
         self.focus();
@@ -355,10 +414,60 @@ impl Panel {
             let _ = self.view.focus();
         }
     }
+    pub(super) fn select_history(&mut self, status: &Status, scope: HistoryScope, revision: u32) {
+        if revision > self.history_revision {
+            self.history_scope = scope;
+            self.history_revision = revision;
+            self.history = None;
+            self.update(status);
+        }
+    }
+
+    pub(super) fn quota_history(
+        &self,
+        revision: u32,
+        rows: Option<netnut_rotator_rust::journal::QuotaHistory>,
+    ) {
+        if let Ok(rows) = serde_json::to_string(&rows) {
+            let _ = self
+                .view
+                .evaluate_script(&format!("receiveQuotaHistory({revision},{rows})"));
+        }
+    }
+
+    pub(super) fn clear_quota_history(&self) {
+        let _ = self.view.evaluate_script("closeQuotaHistory()");
+    }
+
     pub fn update(&mut self, status: &Status) {
-        if self.ready {
-            let data = self.labels.snapshot(status);
-            let _ = self.view.evaluate_script(&format!("receive({data})"));
+        if !self.ready {
+            return;
+        }
+        let data = self.labels.snapshot(status).to_string();
+        let history = self
+            .labels
+            .history(status, self.history_scope, self.history_revision);
+        let data_changed = data != self.snapshot;
+        let history_changed = history != self.history;
+        if data_changed || history_changed {
+            let next = if data_changed { &data } else { "null" };
+            let chart = if history_changed {
+                history.as_deref().unwrap_or("null")
+            } else {
+                "null"
+            };
+            if self
+                .view
+                .evaluate_script(&format!("updatePanel({next},{chart})"))
+                .is_ok()
+            {
+                if data_changed {
+                    self.snapshot = data;
+                }
+                if history_changed {
+                    self.history = history;
+                }
+            }
         }
     }
 }
@@ -430,6 +539,30 @@ mod tests {
         assert!(!v.to_string().contains("private.example"));
         assert_eq!(menu_action("quit"), None);
         assert_eq!(menu_action("target:2;quit"), None);
+    }
+    #[test]
+    fn history_only_sends_data_for_selected_scope() {
+        use netnut_rotator_rust::journal::Activity;
+        let now = crate::desktop::unix_now();
+        let status = Status {
+            activity: Activity {
+                samples: vec![(now - 7200, Some(91)), (now - 60, Some(14))],
+                changes: vec![(now - 60, 2, 3)],
+            }
+            .into(),
+            ..Default::default()
+        };
+        let labels = Labels::default();
+        assert!(labels.history(&status, HistoryScope::None, 0).is_none());
+        let overview: Value =
+            serde_json::from_str(&labels.history(&status, HistoryScope::Overview, 0).unwrap())
+                .unwrap();
+        assert_eq!(overview["samples"], json!([[now - 60, 14]]));
+        assert_eq!(overview["changes"], json!([]));
+        let day: Value =
+            serde_json::from_str(&labels.history(&status, HistoryScope::Day, 2).unwrap()).unwrap();
+        assert_eq!(day["samples"], json!([[now - 7200, 91], [now - 60, 14]]));
+        assert_eq!(day["changes"], json!([[now - 60, 2, 3]]));
     }
     #[test]
     fn popover_fits_scaled_secondary_display_at_both_edges() {

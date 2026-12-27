@@ -27,6 +27,11 @@ pub(crate) enum Update {
     #[cfg(windows)]
     Activate,
     Panel(tao::window::WindowId, String),
+    QuotaHistory(
+        tao::window::WindowId,
+        u32,
+        Option<netnut_rotator_rust::journal::QuotaHistory>,
+    ),
 }
 fn metric(v: Option<u64>) -> String {
     match v {
@@ -50,7 +55,7 @@ fn summary(s: &Status) -> String {
         if s.stale { " (stale)" } else { "" }
     )
 }
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -66,7 +71,10 @@ fn duration(seconds: u64) -> String {
 }
 
 fn quota_label(index: usize, quota: Quota, now: u64) -> String {
-    let Quota::Known { percent, reset_at } = quota else {
+    let Quota::Known {
+        percent, reset_at, ..
+    } = quota
+    else {
         return format!("Account {index} · Quota unavailable");
     };
     if !(0.0..=100.0).contains(&percent) {
@@ -334,6 +342,23 @@ pub fn run(
                 let Some(p) = panel.as_mut().filter(|p| p.id()==id) else {return;};
                 match request.as_str() {
                     "ready" => p.show(&current, compact),
+                    key if key.starts_with("history:") => {
+                        if let Some((scope, revision)) = crate::panel::HistoryScope::from_request(key) {
+                            p.select_history(&current, scope, revision);
+                        }
+                    }
+                    key if key.starts_with("quota-history:") => {
+                        let mut parts = key.split(':').skip(1);
+                        if let (Some(number), Some(days), Some(revision), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+                            && let (Ok(number), Ok(days @ (1 | 7 | 30)), Ok(revision)) = (number.parse(), days.parse(), revision.parse::<u32>())
+                            && let Some(account) = p.account(number)
+                            && current.accounts.iter().any(|a| a.id == account)
+                        {
+                            let proxy = panel_proxy.clone();
+                            let _ = tx.send(Command::QuotaHistory { router: current.config.url.clone(), account, days,
+                                reply: Box::new(move |rows| { let _ = proxy.send_event(Update::QuotaHistory(id, revision, rows)); }) });
+                        }
+                    }
                     "drag" => p.drag(),
                     "pin" => p.toggle_pin(),
                     key if key.starts_with("priority:") || key.starts_with("alert:") => {
@@ -371,10 +396,16 @@ pub fn run(
                     }
                 }
             }
+            Event::UserEvent(Update::QuotaHistory(id, revision, rows)) => {
+                if let Some(p) = panel.as_ref().filter(|p| p.id() == id) { p.quota_history(revision, rows); }
+            }
             Event::UserEvent(Update::State(s)) => {
                 let s = *s;
                 alerts.observe(&s,s.mask,started.elapsed().as_secs());
-                if let Some(p)=&mut panel {p.update(&s);}
+                if let Some(p)=&mut panel {
+                    if current.config.url != s.config.url { p.clear_quota_history(); }
+                    p.update(&s);
+                }
                 if !initialized || current.observed != s.observed || current.active.len() != s.active.len()
                     || current.desired != s.desired || current.codex_tokens != s.codex_tokens
                     || current.config.auto != s.config.auto || current.config.max_slots != s.config.max_slots || current.config.target != s.config.target
@@ -536,6 +567,7 @@ mod tests {
                     Quota::Known {
                         percent: 0.0,
                         reset_at: Some(3700),
+                        weekly: None,
                     },
                 ),
             ],

@@ -522,6 +522,19 @@ details p {
   margin-top: 12px;
   font-size: 12px;
 }
+.quotaToggle { margin-block: 8px; }
+.quotaHistory { margin-block: 6px 14px; }
+.quotaHistory figure { margin: 12px 0; }
+.quotaHistory figcaption { display: flex; justify-content: space-between; font-weight: 600; }
+.quotaHistory figcaption span { color: var(--muted); font-size: 11px; font-weight: 400; }
+.quotaPlot { display: flex; align-items: stretch; color: #ff9566; }
+.quotaHistory figure + figure .quotaPlot { color: #b9db83; }
+.quotaPlot > div { display: flex; flex-direction: column; justify-content: space-between; font-size: 10px; }
+.quotaPlot svg { flex: 1; min-width: 0; }
+.quotaLine, .quotaGrid { fill: none; stroke: currentColor; }
+.quotaLine { stroke-width: 1.7; }
+.quotaGrid { opacity: .22; }
+.quotaPlot circle { fill: currentColor; }
 .setting {
   padding: 13px 0;
   border-bottom: 1px solid var(--hair);
@@ -758,14 +771,13 @@ select {
   isolation: isolate;
   overflow: hidden;
 }
-.dcn-card > svg[aria-hidden] {
+.dcn-glow {
   position: absolute;
   inset: 0;
   z-index: -1;
-  width: 100%;
-  height: 100%;
   pointer-events: none;
-  opacity: 0.43;
+  opacity: 0.33;
+  background: var(--glow-idle) 0 0 / 100% 100% no-repeat;
   mask-image: linear-gradient(135deg, transparent 25%, #000 100%);
 }
 .numbers.dcn-card {
@@ -784,7 +796,6 @@ select {
 .matrix {
   height: 37px;
   margin-top: 11px;
-  filter: drop-shadow(0 1px 4px #ffffff1c);
 }
 .rate b {
   font:
@@ -1258,9 +1269,6 @@ nav button:before,
 .app .railmark:before {
   opacity: 0.85;
 }
-.dcn-card > svg[aria-hidden] {
-  opacity: 0.33;
-}
 .track i {
   border-right-color: #fff5da;
 }
@@ -1348,24 +1356,13 @@ nav button:before,
     display: none;
   }
 }
-.dcn-card-boost {
-  opacity: 0;
-  transition: opacity 0s linear var(--dcn-out);
-}
 @media (hover: hover) {
-  .dcn-card:hover .dcn-card-boost {
-    opacity: 1;
-    transition-delay: var(--dcn-in);
+  .dcn-card:hover > .dcn-glow {
+    background-image: var(--glow-active);
   }
 }
-.dcn-card:focus-within .dcn-card-boost {
-  opacity: 1;
-  transition-delay: var(--dcn-in);
-}
-@media (prefers-reduced-motion: reduce) {
-  .dcn-card-boost {
-    transition-delay: 0s !important;
-  }
+.dcn-card:focus-within > .dcn-glow {
+  background-image: var(--glow-active);
 }
 
 html,

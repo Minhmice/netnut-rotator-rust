@@ -1,4 +1,6 @@
 mod priority;
+pub(crate) mod quota_history;
+pub use quota_history::QuotaHistory;
 mod timeline;
 use std::path::Path;
 pub use timeline::Event;
@@ -104,6 +106,7 @@ impl Journal {
                 before_count INTEGER NOT NULL, after_count INTEGER NOT NULL
             );",
         )?;
+        tx.execute_batch(quota_history::SCHEMA)?;
         let defaults = Config::default();
         if legacy {
             tx.execute(

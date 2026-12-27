@@ -3,18 +3,48 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Quota {
     Unknown,
-    Known { percent: f64, reset_at: Option<i64> },
+    Known {
+        percent: f64,
+        reset_at: Option<i64>,
+        weekly: Option<QuotaWindow>,
+    },
+    WeeklyOnly(QuotaWindow),
     AccountFault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuotaWindow {
+    pub percent: f64,
+    pub reset_at: Option<i64>,
 }
 
 impl Quota {
     fn valid(self) -> Option<(f64, Option<i64>)> {
         match self {
-            Self::Known { percent, reset_at } if (0.0..=100.0).contains(&percent) => {
-                Some((percent, reset_at))
-            }
+            Self::Known {
+                percent, reset_at, ..
+            } if (0.0..=100.0).contains(&percent) => Some((percent, reset_at)),
             _ => None,
         }
+    }
+
+    pub(crate) fn weekly(self) -> Option<QuotaWindow> {
+        match self {
+            Self::Known { weekly, .. } => weekly,
+            Self::WeeklyOnly(weekly) => Some(weekly),
+            _ => None,
+        }
+        .filter(|weekly| (0.0..=100.0).contains(&weekly.percent))
+    }
+
+    fn standby_rank(self) -> Option<(f64, f64, Option<i64>)> {
+        let (session, reset) = self.valid()?;
+        let weekly = self.weekly()?.percent;
+        (session > 20.0 && weekly > 0.0).then_some((weekly, session, reset))
+    }
+
+    pub(crate) fn eligible(self) -> bool {
+        self.standby_rank().is_some()
     }
 }
 
@@ -33,8 +63,17 @@ impl Account {
         Some(percent > f64::from(threshold))
     }
 
-    fn needs_replacement(&self) -> bool {
-        self.quota == Quota::AccountFault || self.above_threshold() == Some(false)
+    pub(crate) fn needs_replacement(&self) -> bool {
+        self.quota == Quota::AccountFault
+            || self
+                .quota
+                .weekly()
+                .is_some_and(|weekly| weekly.percent == 0.0)
+            || self.above_threshold() == Some(false)
+    }
+
+    pub(crate) fn healthy(&self) -> bool {
+        self.above_threshold() == Some(true) && !self.needs_replacement()
     }
 }
 
@@ -80,7 +119,7 @@ pub(crate) fn decide_ranked(input: &DecisionInput<'_>, ranks: &HashMap<String, i
         let Some(pending) = input.pending else {
             return Decision::Hold("Pending request counts unavailable");
         };
-        let is_healthy = |account: &Account| account.above_threshold() == Some(true);
+        let is_healthy = Account::healthy;
         let healthy = active().filter(|account| is_healthy(account)).count();
         if healthy < target {
             return Decision::Hold("Not enough healthy slots to retire");
@@ -125,22 +164,19 @@ pub(crate) fn decide_ranked(input: &DecisionInput<'_>, ranks: &HashMap<String, i
         };
     }
     let next = standbys()
-        .filter_map(|account| {
-            let (percent, reset) = account.quota.valid()?;
-            (percent > 20.0).then_some((&account.id, percent, reset))
-        })
-        .min_by(|a, b| {
-            rank(b.0)
-                .cmp(&rank(a.0))
-                .then_with(|| b.1.total_cmp(&a.1))
-                .then_with(|| a.2.is_none().cmp(&b.2.is_none()))
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.0.cmp(b.0))
+        .filter_map(|account| Some((&account.id, account.quota.standby_rank()?)))
+        .min_by(|(a, (aw, ah, ar)), (b, (bw, bh, br))| {
+            bw.total_cmp(aw)
+                .then_with(|| rank(b).cmp(&rank(a)))
+                .then_with(|| bh.total_cmp(ah))
+                .then_with(|| ar.is_none().cmp(&br.is_none()))
+                .then_with(|| ar.cmp(br))
+                .then_with(|| a.cmp(b))
         });
     match (old, next) {
         (_, None) => Decision::Hold("No eligible Codex standby"),
-        (None, Some((new, _, _))) => Decision::Fill(new.clone()),
-        (Some(old), Some((new, _, _))) => Decision::Replace {
+        (None, Some((new, _))) => Decision::Fill(new.clone()),
+        (Some(old), Some((new, _))) => Decision::Replace {
             old: old.id.clone(),
             new: new.clone(),
         },
@@ -158,6 +194,10 @@ mod tests {
             quota: Quota::Known {
                 percent,
                 reset_at: None,
+                weekly: Some(QuotaWindow {
+                    percent: 100.0,
+                    reset_at: None,
+                }),
             },
             threshold: Some(10),
         }
@@ -165,18 +205,14 @@ mod tests {
 
     #[test]
     fn standby_priority_only_ranks_eligible_accounts_and_preserves_tiebreakers() {
-        let accounts = [
+        let mut accounts = [
             account("active", true, 50.0),
             account("ineligible-high", false, 20.0),
             account("lower-high", false, 30.0),
             account("higher-high", false, 40.0),
             account("normal", false, 99.0),
         ];
-        let ranks = HashMap::from([
-            ("ineligible-high".into(), 1),
-            ("lower-high".into(), 1),
-            ("higher-high".into(), 1),
-        ]);
+        let ranks = HashMap::from([("ineligible-high".into(), 1), ("higher-high".into(), 1)]);
         let input = DecisionInput {
             accounts: &accounts,
             target: 2,
@@ -190,6 +226,35 @@ mod tests {
             Decision::Fill("higher-high".into())
         );
         assert_eq!(decide(&input), Decision::Fill("normal".into()));
+        if let Quota::Known {
+            weekly: Some(weekly),
+            ..
+        } = &mut accounts[2].quota
+        {
+            weekly.percent = 99.0;
+        }
+        for index in [3, 4] {
+            let Quota::Known {
+                weekly: Some(weekly),
+                ..
+            } = &mut accounts[index].quota
+            else {
+                unreachable!()
+            };
+            weekly.percent = 80.0;
+        }
+        let input = DecisionInput {
+            accounts: &accounts,
+            target: 2,
+            standbys_read: true,
+            retire_authorized: false,
+            boosted_id: None,
+            pending: None,
+        };
+        assert_eq!(
+            decide_ranked(&input, &ranks),
+            Decision::Fill("lower-high".into())
+        );
     }
 
     #[test]

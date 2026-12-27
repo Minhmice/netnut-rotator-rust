@@ -106,6 +106,12 @@ pub enum Command {
     Rpm(u64),
     StandbyInterval(u64),
     Account(String, bool),
+    QuotaHistory {
+        router: String,
+        account: String,
+        days: u8,
+        reply: Box<dyn FnOnce(Option<crate::journal::QuotaHistory>) + Send>,
+    },
 }
 
 enum NextCheck {
@@ -151,7 +157,7 @@ impl Runtime {
     }
     fn connect(&mut self) -> Result<(), &'static str> {
         let credentials = Credentials::load(&self.data)?;
-        let client = RouterClient::new(&credentials.url, &credentials.password)
+        let mut client = RouterClient::new(&credentials.url, &credentials.password)
             .map_err(|_| "Cannot initialize 9Router")?;
         let switched = self.status.config.url != credentials.url;
         let mut config = self.status.config.clone();
@@ -168,6 +174,7 @@ impl Runtime {
         self.forecast = Default::default();
         self.last_usage = None;
         self.pending_by_account = None;
+        client.capture_quotas();
         self.client = Some(client);
         self.status = Status {
             mask: self.status.mask,
@@ -281,6 +288,19 @@ impl Runtime {
         self.status.config = cfg;
         self.retire = retire;
         Ok(())
+    }
+
+    fn save_quota_history(&mut self) {
+        if let Some(client) = &mut self.client {
+            let readings = client.take_readings();
+            if self
+                .journal
+                .record_quotas(&self.status.config.url, &readings, now_ms() / 1000)
+                .is_err()
+            {
+                self.status.history_error = true;
+            }
+        }
     }
 
     fn update_accounts(&mut self) {
@@ -509,6 +529,12 @@ impl Runtime {
             tokio::select! {biased;
                 action=commands.recv()=>{
                     let Some(action)=action else {break};
+                    if let Command::QuotaHistory { router, account, days, reply } = action {
+                        reply(if router == self.status.config.url && matches!(days, 1 | 7 | 30) {
+                            self.journal.quota_history(&router, &account, days, now_ms() / 1000).ok()
+                        } else { None });
+                        continue;
+                    }
                     if let Command::Account(id,on)=action {
                         self.status.switching=true;
                         self.status.account_notice="Updating account…";
@@ -517,6 +543,7 @@ impl Runtime {
                             Some(client) if self.status.observed && !self.status.stale => crate::engine::manual_account(client,&self.journal,&self.status.config,&id,on).await,
                             _=> Err("Refresh accounts before changing them"),
                         };
+                        self.save_quota_history();
                         self.status.switching=false;
                         if result.is_ok(){
                             let at=now_ms()/1000;
@@ -549,6 +576,7 @@ impl Runtime {
                 }
                 _=sleep_until(check),if connected=>{
                     let next = self.check().await;
+                    self.save_quota_history();
                     self.status.checking = false;
                     if self.status.observed { self.update_accounts(); }
                     resume_after_scan = matches!(next, NextCheck::AfterStandbys);
@@ -567,7 +595,9 @@ impl Runtime {
                 }
                 _=sleep_until(standby),if connected=>{
                     let seconds = self.status.config.standby_interval;
-                    if !self.pool.refresh_standby_batch(self.client.as_ref().unwrap(), seconds).await {
+                    let more = self.pool.refresh_standby_batch(self.client.as_ref().unwrap(), seconds).await;
+                    self.save_quota_history();
+                    if !more {
                         standby = Instant::now() + Duration::from_secs(seconds);
                         if self.status.observed {
                             self.update_accounts();

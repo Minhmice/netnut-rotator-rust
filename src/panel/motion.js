@@ -33,26 +33,16 @@ function sweep(el, axis = "y", amount = 12, lag = 0, ms = 245) {
   );
 }
 function rollDigits() {
+  if (reduce.matches || keyboard) return;
   const matrix = $(".matrix");
   if (!matrix) return;
-  const ns = matrix.namespaceURI;
-  let prev = -20,
-    group,
-    index = -1;
-  const cols = new Map();
-  for (const node of [...matrix.children]) {
-    const x = +node.getAttribute("cx");
-    if (!cols.has(x)) {
-      if (x - prev > 5) {
-        group = document.createElementNS(ns, "g");
-        matrix.append(group);
-        index++;
-        sweep(group, "y", index % 2 ? 14 : -14, 60 + index * 35, 290);
-      }
-      cols.set(x, group);
-      prev = x;
-    }
-    cols.get(x).append(node);
+  let i = 0;
+  for (const glyph of matrix.children) {
+    animate(glyph, [
+      { opacity: 0, transform: `translateY(${i % 2 ? 14 : -14}px)` },
+      { opacity: 1, transform: "translateY(0)" },
+    ], 290, 60 + i * 35);
+    i++;
   }
 }
 function arrive(k, old) {
