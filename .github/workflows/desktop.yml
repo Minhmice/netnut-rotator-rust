@@ -191,7 +191,15 @@ jobs:
           [AppIcon]::Verify($exe, [IO.File]::ReadAllBytes((Resolve-Path 'icons/icon.ico').Path))
           Move-Item target/release/bundle/nsis/*.exe '${{ matrix.installer }}'
           $version = (python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])")
-          if ((& $exe --version) -ne $version) { throw 'Executable version mismatch' }
+          # PowerShell can close the pipeline before a Windows GUI executable exits.
+          function Assert-AppVersion([string]$path) {
+            $out = Join-Path $env:RUNNER_TEMP 'netnut-version.txt'
+            $probe = Start-Process -FilePath $path -ArgumentList '--version' -RedirectStandardOutput $out -Wait -PassThru
+            if ($probe.ExitCode -ne 0 -or (Get-Content -Raw $out).Trim() -ne $version) {
+              throw "Executable version mismatch: $path"
+            }
+          }
+          Assert-AppVersion $exe
           if ((Get-Item $exe).VersionInfo.ProductVersion -ne $version) { throw 'VERSIONINFO mismatch' }
           if ((Get-Item '${{ matrix.installer }}').VersionInfo.ProductVersion -ne $version) { throw 'NSIS version mismatch' }
           $install = Join-Path $env:LOCALAPPDATA 'Programs\Netnut Rotator'
@@ -199,7 +207,9 @@ jobs:
           if ($installer.ExitCode -ne 0) { throw 'Installer failed' }
           $installed = Join-Path $install 'netnut-rotator-rust.exe'
           if (!(Test-Path $installed)) { throw 'Installed executable missing' }
-          if ((& $installed --version) -ne $version) { throw 'Installed version mismatch' }
+          Assert-AppVersion $installed
+          $registered = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Netnut Rotator'
+          if ($registered.DisplayVersion -ne $version -or $registered.InstallLocation.Trim('"') -ne $install) { throw 'NSIS registration mismatch' }
           $env:NETNUT_DATA_DIR = Join-Path $env:RUNNER_TEMP 'smoke-data'
           New-Item -ItemType Directory -Path $env:NETNUT_DATA_DIR | Out-Null
           $process = Start-Process -FilePath $installed -ArgumentList '--smoke-test' -PassThru
