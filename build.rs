@@ -1,6 +1,8 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=NETNUT_UPDATE_PUBLIC_KEY_HEX");
+    println!("cargo:rerun-if-env-changed=NETNUT_APPLE_TEAM_ID");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
         || env::var_os("CARGO_FEATURE_DESKTOP").is_none()
@@ -13,7 +15,39 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let script = out.join("app-icon.rc");
     let resource = out.join("app-icon.res");
-    fs::write(&script, "1 ICON \"icons/icon.ico\"\r\n").expect("write app-icon.rc");
+    let version = env::var("CARGO_PKG_VERSION").expect("Cargo version");
+    let parts: Vec<u16> = version
+        .split('.')
+        .map(|part| part.parse().expect("numeric version"))
+        .collect();
+    assert_eq!(parts.len(), 3, "expected stable version");
+    let comma = format!("{},{},{},0", parts[0], parts[1], parts[2]);
+    let resource_script = format!(
+        r#"1 ICON "icons/icon.ico"
+1 VERSIONINFO
+FILEVERSION {comma}
+PRODUCTVERSION {comma}
+FILEFLAGSMASK 0x3fL
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "FileVersion", "{version}\0"
+      VALUE "ProductVersion", "{version}\0"
+      VALUE "ProductName", "Netnut Rotator\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#
+    );
+    fs::write(&script, resource_script).expect("write app-icon.rc");
 
     let status = Command::new(sdk_rc().unwrap_or_else(|| PathBuf::from("rc.exe")))
         .args(["/nologo", "/fo"])

@@ -14,14 +14,24 @@ Netnut Rotator keeps a pool of **Codex accounts on 9Router** ready to serve requ
 
 ## Install
 
-Open a successful run of the [Desktop bundles workflow](https://github.com/Minhmice/netnut-rotator-rust/actions/workflows/desktop.yml) and download the artifact for your platform. These are **GitHub Actions artifacts**, not GitHub Releases. Each includes `SHA256SUMS`.
+For stable builds, use [GitHub Releases](https://github.com/Minhmice/netnut-rotator-rust/releases). The first version with the updater must be installed manually. For CI testing, use a successful run of the [Desktop bundles workflow](https://github.com/Minhmice/netnut-rotator-rust/actions/workflows/desktop.yml). Each artifact includes `SHA256SUMS`.
 
 | Platform | Artifact | Installer |
 | --- | --- | --- |
 | macOS · Apple Silicon | `macos-arm64-dmg` | `Netnut-Rotator-macOS-arm64.dmg` |
 | Windows · x64 | `windows-x64-nsis` | `Netnut-Rotator-Windows-x64-setup.exe` |
 
-On Windows, setup can download the WebView2 bootstrapper if needed. The workflow does not configure code signing or notarization. If no artifact is available, [build from source](#build-from-source).
+On Windows, setup can download the WebView2 bootstrapper if needed. Install per user. On macOS, copy the app to Applications before opening it; do not run it from a mounted DMG. Development artifacts are not a substitute for signed stable releases. If no artifact is available, [build from source](#build-from-source).
+
+### Automatic updates (0.4.0 and later)
+
+Use **Updates** in the tray menu. Signed builds check at launch and every six hours, or when you choose **Check for updates**. A public repository needs no token. For private access, use **Set GitHub access** with a fine-grained token restricted to this repository and read-only Contents. It stays in Keychain or Windows Credential Manager. Removing access disables automatic updates and discards pending packages. To revoke the token itself, delete it under GitHub **Settings → Developer settings → Personal access tokens**.
+
+Only a newer stable version for this platform with a verified signed manifest and package digest can be installed. Use **Install and restart**, or quit normally with automatic updates enabled. Closing the panel is not quitting. An unfinished handoff delays installation. A failed first launch before the health check commits can restore the previous application and database. Builds without a pinned key, nonstandard locations and isolated profiles require manual installation.
+
+After rollback, the failed version is skipped until you explicitly check again or a newer version appears. Windows installs the program separately from its data, under `%LOCALAPPDATA%\Programs\Netnut Rotator` by default. If power fails during replacement, sign in again to allow recovery. Windows policies that block login items may require manual repair. Do not delete the backup or data directory during recovery.
+
+Maintainers: protect release tags, configure the `stable-release` environment, the `NETNUT_UPDATE_PUBLIC_KEY_HEX` and `NETNUT_APPLE_TEAM_ID` repository variables, and the signing secrets referenced in the workflow. Never store private keys in the repository. A stable tag must match Cargo and the packaged versions. Publication requires both platform checks, macOS Developer ID signing and notarization, and a signed manifest for each asset.
 
 ## Quick start
 
@@ -48,11 +58,19 @@ On Windows, setup can download the WebView2 bootstrapper if needed. The workflow
 
 Auto Scaling uses observed Codex RPM and pending requests to adjust the target. Turning an account off manually excludes it from automatic rotation until you turn it back on.
 
+### Inspecting the pool
+
+The tray distinguishes active slots from healthy slots and verified reserves. Set a reserve warning threshold of 1–8; unknown readings are not counted as ready. HTTP 429 means quota could not be measured, not that 0% remains. Decision previews are informational and never authorize router changes.
+
+Search Roster by the displayed account number, filter by status or sort within groups by Weekly or reset. Disabling an active account shows its impact and requires confirmation; a changed roster can invalidate it. Orbit lists observed reset times. Pulse filters apply to events independently of the RPM chart.
+
 ## Quota history
 
 Open **Roster → account details → Quota history** to see **5h** and **Weekly** remaining quota on the same 0–100% scale. Choose **24h**, **7 days** (default), or **30 days**.
 
 Rotator records the observations it already reads from the 9Router API, with no extra quota requests. History stays in local SQLite for up to 30 days and is loaded only for the account you open. A measured **0%** is shown as zero; unavailable readings are gaps, and quota resets break the line. History accumulates from the first poll with this feature. It does not import past quota or token usage from the 9Router database.
+
+Confirmed manual and automatic changes are marked on account history. Recent events in Pulse cover seven days; the account view can include up to 100 markers in the selected range. Old gaps without recorded causes remain unknown. Weekly depletion estimates need multiple recent observations within one reset cycle and are hidden when unreliable or later than reset.
 
 ## Configuration
 
@@ -86,4 +104,4 @@ cargo fmt --check
 cargo test --locked --features desktop --tests
 ```
 
-The [browser tests](tests/panel.test.mjs) require Node.js, plus Playwright and Chromium installed through the sibling `proxy-checker` checkout. Run them with `node --test tests/panel.test.mjs` when that checkout is available. For legacy rotation parity tooling, see [Offline policy parity](tools/parity/README.md).
+For [browser tests](tests/panel.test.mjs), install Node.js and run `npm ci`, `npx playwright install chromium`, then `npm test`. For legacy rotation parity tooling, see [Offline policy parity](tools/parity/README.md).

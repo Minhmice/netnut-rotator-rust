@@ -64,6 +64,11 @@ impl Credentials {
 #[derive(Clone, Default)]
 pub struct Status {
     pub mask: u8,
+    pub reserve_min: u8,
+    pub weekly_estimates: Arc<std::collections::HashMap<String, (u64, &'static str)>>,
+    pub preview: String,
+    pub preview_accounts: (Option<String>, Option<String>),
+    pub handoff: String,
     pub ranks: Arc<std::collections::HashMap<String, i8>>,
     pub estimates: Arc<std::collections::HashMap<String, u64>>,
     pub timeline: Arc<[crate::journal::Event]>,
@@ -92,8 +97,60 @@ pub struct Status {
     pub strategy: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct DisableRequest {
+    account: String,
+    router: String,
+    active: Vec<String>,
+    inventory: Vec<String>,
+    pub healthy_after: usize,
+    pub reserves: usize,
+    pub enabled: bool,
+}
+
+impl Status {
+    pub fn pool_counts(&self) -> (usize, usize) {
+        let mut healthy = 0;
+        let mut reserves = 0;
+        for account in self.accounts.iter() {
+            if account.active {
+                healthy += usize::from(account.healthy() && account.fresh(self.config.interval));
+            } else if account.ready
+                && account.fresh(self.config.standby_interval)
+                && !self.blocked.contains(&account.id)
+            {
+                reserves += 1;
+            }
+        }
+        (healthy, reserves)
+    }
+
+    // The native confirmation owns this value. It cannot be constructed or replayed by JS.
+    pub fn disable_request(&self, id: &str) -> Option<DisableRequest> {
+        if !self.observed || self.stale || self.switching || !self.active.iter().any(|a| a == id) {
+            return None;
+        }
+        let account = self.accounts.iter().find(|a| a.id == id && a.active)?;
+        let (healthy, reserves) = self.pool_counts();
+        Some(DisableRequest {
+            account: id.to_owned(),
+            router: self.config.url.clone(),
+            active: self.active.clone(),
+            inventory: self.accounts.iter().map(|a| a.id.clone()).collect(),
+            healthy_after: healthy.saturating_sub(usize::from(
+                account.healthy() && account.fresh(self.config.interval),
+            )),
+            reserves,
+            enabled: self.config.enabled,
+        })
+    }
+}
+
 pub enum Command {
     Priority(String, i8),
+    Reserve(u8),
+    Disable(DisableRequest),
+    StopForUpdate(Box<dyn FnOnce(bool) + Send>),
     Alert(u8, bool),
     Rotation(bool),
     Target(u8, Vec<String>),
@@ -137,12 +194,14 @@ impl Runtime {
         let journal = Journal::open(&data.join("state.sqlite3"))?;
         let config = journal.config()?;
         let mask = journal.alert_mask()?;
+        let reserve_min = journal.reserve_min()?;
         Ok(Self {
             journal,
             data: data.into(),
             client: None,
             status: Status {
                 mask,
+                reserve_min,
                 desired: config.target,
                 config,
                 ..Default::default()
@@ -178,6 +237,7 @@ impl Runtime {
         self.client = Some(client);
         self.status = Status {
             mask: self.status.mask,
+            reserve_min: self.status.reserve_min,
             desired: config.target,
             config,
             connected: true,
@@ -187,6 +247,13 @@ impl Runtime {
         Ok(())
     }
     fn apply(&mut self, action: Command) -> Result<(), &'static str> {
+        if let Command::Reserve(min @ 1..=8) = action {
+            self.journal
+                .set_reserve_min(min)
+                .map_err(|_| "Reserve threshold not saved")?;
+            self.status.reserve_min = min;
+            return Ok(());
+        }
         if let Command::Alert(bit @ (1 | 2 | 4 | 8), on) = action {
             let mask = if on {
                 self.status.mask | bit
@@ -314,11 +381,16 @@ impl Runtime {
         }
         let accounts = self.pool.account_views(self.status.config.standby_interval);
         let now = now_ms() / 1000;
+        self.forecast.set_interval(self.status.config.interval);
         let mut estimates = self.forecast.update(&accounts, now);
         for seconds in estimates.values_mut() {
             *seconds = seconds.saturating_add(now);
         }
         self.status.estimates = Arc::new(estimates);
+        self.status.weekly_estimates = Arc::new(self.forecast.weekly_estimates());
+        self.status.preview = self.pool.preview().to_owned();
+        let (old, new) = self.pool.preview_accounts();
+        self.status.preview_accounts = (old.map(str::to_owned), new.map(str::to_owned));
         match self.journal.priorities(&self.status.config.url) {
             Ok(ranks) => self.status.ranks = Arc::new(ranks),
             Err(_) => self.status.account_notice = "Could not read priorities",
@@ -524,6 +596,7 @@ impl Runtime {
         let mut usage = check;
         let mut standby = check;
         let mut resume_after_scan = false;
+        let mut refresh_pending = false;
         loop {
             let connected = self.client.is_some();
             tokio::select! {biased;
@@ -535,12 +608,34 @@ impl Runtime {
                         } else { None });
                         continue;
                     }
-                    if let Command::Account(id,on)=action {
+                    if let Command::StopForUpdate(reply)=action {
+                        let safe=matches!(self.journal.intent(),Ok(None)) && !self.status.switching;
+                        reply(safe);
+                        if safe {break;}
+                        continue;
+                    }
+                    if matches!(action,Command::Refresh) && refresh_pending {continue;}
+                    if matches!(action, Command::Account(..) | Command::Disable(_)) {
+                        let (id,on,expected)=match action {
+                            Command::Disable(request) => {
+                                if self.status.disable_request(&request.account).as_ref()!=Some(&request) {
+                                    self.status.account_notice="Accounts changed · confirm again";
+                                    publish(&self.status);
+                                    continue;
+                                }
+                                (request.account,false,Some((request.active,request.inventory)))
+                            }
+                            Command::Account(id,on)=>(id,on,None),
+                            _=>unreachable!(),
+                        };
                         self.status.switching=true;
                         self.status.account_notice="Updating account…";
                         publish(&self.status);
                         let result = match &self.client {
-                            Some(client) if self.status.observed && !self.status.stale => crate::engine::manual_account(client,&self.journal,&self.status.config,&id,on).await,
+                            Some(client) if self.status.observed && !self.status.stale => match expected {
+                                Some((ids,inventory))=>crate::engine::manual_account_checked(client,&self.journal,&self.status.config,&id,on,&ids,&inventory).await,
+                                None=>crate::engine::manual_account(client,&self.journal,&self.status.config,&id,on).await,
+                            },
                             _=> Err("Refresh accounts before changing them"),
                         };
                         self.save_quota_history();
@@ -553,6 +648,7 @@ impl Runtime {
                         }
                         self.status.account_notice=match result {Ok(()) if on=>"Account enabled", Ok(())=>"Off until you enable it · Waiting",Err(e)=>e};
                         self.status.checking=connected;
+                        refresh_pending=connected;
                         check=Instant::now();
                         publish(&self.status);
                         continue;
@@ -564,8 +660,8 @@ impl Runtime {
                     match self.apply(action){
                         Err(e)=>{self.status.reason=e;self.status.account_notice=e;},
                         Ok(())=>{
-                            if refresh{check=Instant::now();self.status.checking=true;}
-                            if reschedule{check=Instant::now()+Duration::from_secs(self.status.config.interval);}
+                            if refresh && self.client.is_some(){check=Instant::now();refresh_pending=true;self.status.checking=true;}
+                            if reschedule && !refresh_pending {check=Instant::now()+Duration::from_secs(self.status.config.interval);}
                             if scan{standby=Instant::now();}
                         }
                     }
@@ -575,7 +671,16 @@ impl Runtime {
                     if self.measure().await {check=Instant::now();}
                 }
                 _=sleep_until(check),if connected=>{
+                    refresh_pending = false;
                     let next = self.check().await;
+                    self.status.handoff=match self.journal.intent() {
+                        Ok(Some(_))=>{
+                            let age=self.journal.intent_started_at().ok().flatten().map_or_else(||"age unknown".to_owned(), |at|format!("{}s",(now_ms()/1000).saturating_sub(at)));
+                            format!("{} · {}",self.status.reason,age)
+                        },
+                        Ok(None)=>String::new(),
+                        Err(_)=>"Handoff state unavailable".to_owned(),
+                    };
                     self.save_quota_history();
                     self.status.checking = false;
                     if self.status.observed { self.update_accounts(); }
@@ -618,6 +723,30 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn confirmation_expires_on_router_or_active_change() {
+        let mut s = Status {
+            observed: true,
+            active: vec!["a".into()],
+            ..Default::default()
+        };
+        s.config.url = "https://a.invalid".into();
+        s.accounts = vec![AccountView {
+            id: "a".into(),
+            active: true,
+            ready: false,
+            quota: Quota::Unknown,
+            threshold: None,
+            checked_at: None,
+        }]
+        .into();
+        let request = s.disable_request("a").unwrap();
+        s.config.url = "https://b.invalid".into();
+        assert_ne!(Some(&request), s.disable_request("a").as_ref());
+        s.active.clear();
+        assert!(s.disable_request("a").is_none());
+    }
+
     #[test]
     fn changing_link_disables_rotation_and_does_not_store_password() {
         let dir = tempfile::tempdir().unwrap();

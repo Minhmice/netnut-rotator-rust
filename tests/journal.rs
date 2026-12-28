@@ -2,6 +2,33 @@ use netnut_rotator_rust::journal::{Config, Intent, Journal};
 use rusqlite::Connection;
 
 #[test]
+fn reserve_and_intent_time_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite");
+    let journal = Journal::open(&path).unwrap();
+    assert_eq!(journal.reserve_min().unwrap(), 1);
+    assert!(journal.set_reserve_min(0).is_err());
+    assert!(journal.set_reserve_min(9).is_err());
+    journal.set_reserve_min(8).unwrap();
+    let intent = Intent {
+        old: Some("a".into()),
+        new: Some("b".into()),
+        threshold: None,
+        confirmed: false,
+        boosted: false,
+    };
+    journal.begin(&intent).unwrap();
+    let started = journal.intent_started_at().unwrap().unwrap();
+    assert!(started > 0);
+    drop(journal);
+    let journal = Journal::open(&path).unwrap();
+    assert_eq!(journal.reserve_min().unwrap(), 8);
+    assert_eq!(journal.intent_started_at().unwrap(), Some(started));
+    journal.finish().unwrap();
+    assert_eq!(journal.intent_started_at().unwrap(), None);
+}
+
+#[test]
 fn legacy_upgrade_preserves_pending_handoff_and_settings() {
     for (legacy_interval, expected_interval) in [(60, 180), (300, 300)] {
         let dir = tempfile::tempdir().unwrap();

@@ -28,7 +28,7 @@ impl Quota {
         }
     }
 
-    pub(crate) fn weekly(self) -> Option<QuotaWindow> {
+    pub fn weekly(self) -> Option<QuotaWindow> {
         match self {
             Self::Known { weekly, .. } => weekly,
             Self::WeeklyOnly(weekly) => Some(weekly),
@@ -98,6 +98,10 @@ pub struct DecisionInput<'a> {
 
 pub fn decide(input: &DecisionInput<'_>) -> Decision {
     decide_ranked(input, &HashMap::new())
+}
+
+pub fn preview(input: &DecisionInput<'_>, ranks: &HashMap<String, i8>) -> Decision {
+    decide_ranked(input, ranks)
 }
 
 pub(crate) fn decide_ranked(input: &DecisionInput<'_>, ranks: &HashMap<String, i8>) -> Decision {

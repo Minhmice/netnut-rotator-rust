@@ -37,6 +37,8 @@ let state,
   group = 0,
   range = 0,
   focusAccount = 0;
+let rosterSearch = "", rosterFilter = "all", rosterSort = "default";
+let pulseType = "all", pulseAccount = "all", pulseTime = "all";
 const send = (command) => window.ipc.postMessage(command);
 const slots = [2, 3, 4, 5, 6, 7, 8];
 const duration = (n) =>
@@ -78,6 +80,7 @@ function prefs() {
     }
     ${select("interval", "Active checks", c.interval, cadence, duration)}
     ${select("standby", "Standby checks", c.standby_interval, cadence.slice(5), duration)}
+    ${select("reserve", "Minimum ready standby", state.reserve_min ?? 1, [1,2,3,4,5,6,7,8])}
     <label class="setting">Open at sign-in<input type="checkbox" name="login" ${c.autostart ? "checked" : ""}></label>
     <h2>Notifications</h2>
     ${['No ready standby','9Router offline','Authentication issue','Over capacity'].map((name,i)=>`<label class="setting">${name}<input type="checkbox" name="alert:${1<<i}" ${state.mask & (1<<i) ? 'checked':''}></label>`).join('')}
@@ -162,7 +165,8 @@ function render(focus = "") {
     ${settings ? btn("settings", "Back", "back") : btn("compact", compact ? "Expand" : "Pocket", compact ? "expand" : "shrink") + btn("settings", "Settings")}</div></div>`);
   const showPulse = !settings && !compact && page === 2;
   const body = settings ? prefs() : compact ? pocket() : showPulse ? pulseMarkup : page === 0 ? overview() : page === 1 ? roster() : orbit();
-  region(".panelBody", `<div class="panelBody">${body}</div>`);
+  if (!settings && !compact && page === 1 && $(".panelBody .roster")) updateRoster(body);
+  else region(".panelBody", `<div class="panelBody">${body}</div>`);
   if (showPulse) updatePulse($("[data-pulse]"));
   region(".bottom", settings ? null : `<div class="bottom split">
     <button class="flex accent" data-go="settings">${icon("auto", 15)}${c.auto ? `Auto · ${c.min_slots}–${c.max_slots}` : `Manual · ${c.target}`}</button>
@@ -203,6 +207,7 @@ function receive(next, initialCompact, windows, initialPin, history) {
   chartHistory = history;
   setupPanelGlow($(".app").style);
   render();
+  if (window.__smoke) send("rendered");
   arrive("open", { page, group, range, compact });
 }
 
@@ -246,9 +251,13 @@ function updatePanel(next, history) {
 }
 
 function move(k) {
-  if (/^(on|off):\d+$/.test(k)) {
+  if (/^off:\d+$/.test(k)) {
+    send(`prepareOff:${k.slice(4)}`);
+    return;
+  }
+  if (/^on:\d+$/.test(k)) {
     for (const button of $all('.accountSwitch')) button.disabled = true;
-    $('.surface [role="status"]').textContent = 'Updating account…';
+    $('.surface > div[role="status"]').textContent = 'Updating account…';
     markup.delete(".panelBody");
     send(k);
     return;
@@ -299,6 +308,8 @@ function move(k) {
     } else if (k.startsWith("range")) range = +k.slice(5);
     else if (k.startsWith("id")) {
       focusAccount = +k.slice(2);
+      rosterSearch = "";
+      rosterFilter = "all";
       group = groups().findIndex((rows) =>
         rows.some((a) => a.id === focusAccount),
       );
@@ -344,6 +355,20 @@ document.addEventListener("click", (e) => {
 document.addEventListener("change", (e) => {
   const input = e.target;
   if (!input.name) return;
+  if (input.name === "roster-filter" || input.name === "roster-sort") {
+    if (input.name === "roster-filter") rosterFilter = input.value;
+    else rosterSort = input.value;
+    updateRoster(roster());
+    $("[data-roster-status]").textContent = `${input.name === 'roster-sort' ? 'Sorted' : 'Filtered'} · ${$('.roster').querySelectorAll('[data-row]').length} accounts`;
+    return;
+  }
+  if (input.name.startsWith("pulse-")) {
+    if (input.name === "pulse-type") pulseType = input.value;
+    else if (input.name === "pulse-account") pulseAccount = input.value;
+    else pulseTime = input.value;
+    updatePulse($("[data-pulse]"));
+    return;
+  }
   const cmd = input.name.startsWith('alert:') ? input.name + ':' + Number(input.checked) : ["auto", "login"].includes(input.name)
     ? input.name
     : `${input.name}:${input.value}`;
@@ -355,8 +380,13 @@ document.addEventListener("change", (e) => {
     );
   send(cmd);
 });
+ document.addEventListener("input", (e) => {
+  if (e.target.name !== "roster-search") return;
+  rosterSearch = e.target.value;
+  updateRoster(roster());
+});
 document.addEventListener("keydown", (e) => {
-  if (e.altKey || e.ctrlKey || e.metaKey || e.target.matches("select")) return;
+  if (e.altKey || e.ctrlKey || e.metaKey || e.target.matches("select, input, textarea, [contenteditable]")) return;
   keyboard = true;
   if (e.key === "Escape")
     move(

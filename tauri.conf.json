@@ -2,9 +2,10 @@
   "productName": "Netnut Rotator",
   "identifier": "com.netnutrotator.desktop",
   "bundle": {
+    "publisher": "Netnut Rotator",
     "windows": {
       "webviewInstallMode": { "type": "downloadBootstrapper" },
-      "nsis": { "installerIcon": "icons/icon.ico" }
+      "nsis": { "installerIcon": "icons/icon.ico", "installMode": "currentUser", "installerHooks": "tools/release/install-hooks.nsh" }
     },
     "active": true,
     "targets": ["nsis", "dmg"],

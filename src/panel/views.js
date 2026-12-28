@@ -146,7 +146,7 @@ function forecastLabel(a,now) {
   if (left <= 0) return '';
   return '~' + (left >= 60 ? Math.floor(left/60)+'h ' : '') + left%60 + 'm left';
 }
-const safeText = value => String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const safeText = value => String(value ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 function panelStat(a, now, short = false) {
   const v = panelQuota(a),
     t = panelReset(a.reset_at, now);
@@ -323,7 +323,7 @@ function pocket() {
 function quotaHistoryView(data, days, account) {
   const tabs = [[1, "24h"], [7, "7 days"], [30, "30 days"]].map(([value, label]) =>
     `<button data-go="quota-days:${value}" aria-pressed="${days === value}">${label}</button>`).join("");
-  const chart = (label, points) => {
+  const chart = (label, points, lastSample) => {
     if (!points.length) return `<figure><figcaption>${label}</figcaption><p class="hint">No samples in this range</p></figure>`;
     let path = "", dots = "";
     const x = at => (5 + (at - data.start) / Math.max(1, data.end - data.start) * 286).toFixed(2);
@@ -332,11 +332,12 @@ function quotaHistoryView(data, days, account) {
       path += `${gap || index === 0 ? "M" : "L"}${x(at)} ${y(percent)}`;
       if ((gap || index === 0) && (points[index+1]?.[2] ?? true)) dots += `<circle cx="${x(at)}" cy="${y(percent)}" r="2"/>`;
     }
-    const last = points.at(-1);
-    return `<figure><figcaption>${label}<span>${panelPct(last[1])} last recorded</span></figcaption><div class="quotaPlot"><div aria-hidden="true"><span>100%</span><span>0%</span></div><svg viewBox="0 0 296 70" role="img" aria-label="${label} remaining, 0 to 100 percent; last recorded ${panelPct(last[1])}"><path class="quotaGrid" d="M5 5H291M5 35H291M5 65H291"/><path class="quotaLine" d="${path}"/>${dots}</svg></div></figure>`;
+    const last = lastSample ?? points.at(-1);
+    const markers = (data.markers ?? []).filter(([at]) => at >= data.start && at <= data.end).map(([at,kind]) => `<path d="M${x(at)} 5V65" stroke="#ffad71" stroke-dasharray="2 3"><title>${safeText(kind)} · ${panelTime(at, true)}</title></path>`).join('');
+    return `<figure><figcaption>${label}<span>${panelPct(last[1])} last recorded</span></figcaption><div class="quotaPlot"><div aria-hidden="true"><span>100%</span><span>0%</span></div><svg viewBox="0 0 296 70" role="img" aria-label="${label} remaining, 0 to 100 percent; last recorded ${panelPct(last[1])}"><path class="quotaGrid" d="M5 5H291M5 35H291M5 65H291"/>${markers}<path class="quotaLine" d="${path}"/>${dots}</svg></div></figure>`;
   };
   const format = at => new Date(at * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", ...(days === 1 && {hour: "numeric", minute: "2-digit"}) });
-  return `<section class="quotaHistory" id="quota-history-${account}" aria-label="Quota history for account ${pad(account)}"><div class="views" role="group" aria-label="Quota history range">${tabs}</div>${data === undefined ? '<p role="status">Loading quota history…</p>' : data === null ? '<p role="status">Quota history unavailable</p>' : `${chart("5h", data.session)}${chart("Weekly", data.weekly)}<div class="axis"><span>${format(data.start)}</span><span>${format(data.end)}</span></div>`}</section>`;
+  return `<section class="quotaHistory" id="quota-history-${account}" aria-label="Quota history for account ${pad(account)}"><div class="views" role="group" aria-label="Quota history range">${tabs}</div>${data === undefined ? '<p role="status">Loading quota history…</p>' : data === null ? '<p role="status">Quota history unavailable</p>' : `${chart("5h", data.session, data.last_session)}${chart("Weekly", data.weekly, data.last_weekly)}<div class="axis"><span>${format(data.start)}</span><span>${format(data.end)}</span></div>${data.truncated ? '<p class="hint">Older markers omitted</p>' : ''}<div class="historyNotes">${(data.markers ?? []).map(([at,kind,reason]) => `<p><time>${format(at)}</time> · ${safeText(kind)} · ${safeText(reason)}</p>`).join('')}${(data.gaps ?? []).map(([at,window,reason]) => `<p><time>${format(at)}</time> · ${safeText(window)} gap · ${safeText(reason)}</p>`).join('')}</div>`}</section>`;
 }
 
 function roster() {
@@ -355,7 +356,16 @@ function roster() {
     "Waiting · Recheck after reset",
     "Quota unavailable",
   ];
-  const rows = pools[selected]
+  const query = rosterSearch.trim().toLowerCase().replace(/^account\s*|^a/, "").replace(/^0+/, "");
+  const filtered = pools[selected].filter(a => (!query || String(a.id).includes(query)) && (rosterFilter === "all" || (rosterFilter === "manual" ? a.blocked : rosterFilter === "active" ? a.active : !a.active)));
+  const field = rosterSort === "weekly" ? "weekly_percent" : rosterSort === "session-reset" ? "reset_at" : "weekly_reset_at";
+  if (rosterSort !== "default") filtered.sort((a,b) => {
+    const x = a[field], y = b[field];
+    if (!Number.isFinite(x)) return Number.isFinite(y) ? 1 : 0;
+    if (!Number.isFinite(y)) return -1;
+    return rosterSort === "weekly" ? y-x : x-y;
+  });
+  const rows = filtered
     .map((a) => {
       const v = panelQuota(a),
         t = panelReset(a.reset_at, now);
@@ -367,17 +377,73 @@ function roster() {
           : `Last checked ${panelAge(Math.max(0, now - a.checked_at))} ago`;
       const busy = state.switching || state.checking || !state.observed || !state.connected || state.stale;
       const control = `<button class="accountSwitch" role="switch" aria-label="Account ${pad(a.id)}" aria-checked="${a.active}" data-go="${a.active ? 'off' : 'on'}:${a.id}" ${busy ? 'disabled' : ''}></button>`;
-      return `<div class="accountRow">${control}<details data-id="${a.id}"${focusAccount === a.id ? " open" : ""}><summary>${panelRing(a.id, v)}<div><b>Account ${pad(a.id)}</b><small>${a.blocked ? (a.active ? "Off not confirmed" : "Off · manual") : t === panelDash ? "Reset time unavailable" : t === "Due" ? "Reset due" : `Resets in ${t}`}</small></div><strong class="${panelLow(v) ? "warn" : ""}">${panelPct(v)}</strong>${icon("next", 14)}</summary><p>${a.blocked ? "Excluded from automatic rotation" : a.fault ? "Last quota check failed" : descriptions[selected]}${threshold}<br>${checked}${forecastLabel(a,now) ? `<br>${forecastLabel(a,now)}` : ""}</p><label class="setting">Priority<select name="priority:${a.id}" ${busy ? "disabled":""}>${[[1,"High"],[0,"Normal"],[-1,"Reserve"]].map(([rank,label])=>`<option value="${rank}" ${rank===(a.rank??0)?"selected":""}>${label}</option>`).join("")}</select></label><button class="link quotaToggle" data-go="quota:${a.id}" aria-expanded="false">Quota history</button></details></div>`;
+      const weeklyEta = Number.isFinite(a.weekly_eta) && a.weekly_eta > now ? ` · estimated depletion ${panelTime(a.weekly_eta, true)} (${safeText(a.confidence || "unknown")} confidence)` : "";
+      return `<div class="accountRow" data-row="${a.id}">${control}<details data-id="${a.id}"${focusAccount === a.id ? " open" : ""}><summary>${panelRing(a.id, v)}<div><b>Account ${pad(a.id)}</b><small>${a.blocked ? (a.active ? "Off not confirmed" : "Off · manual") : t === panelDash ? "Reset time unavailable" : t === "Due" ? "Reset due" : `Resets in ${t}`}</small></div><strong class="${panelLow(v) ? "warn" : ""}">${panelPct(v)}</strong>${icon("next", 14)}</summary><p>${safeText(a.eligibility || (a.blocked ? "Excluded from automatic rotation" : a.fault ? "Last quota check failed" : descriptions[selected]))}${threshold}<br>${checked}${forecastLabel(a,now) ? `<br>${forecastLabel(a,now)}` : ""}<br>Weekly ${panelPct(a.weekly_percent)} · reset ${panelReset(a.weekly_reset_at, now)}${weeklyEta}</p><label class="setting">Priority<select name="priority:${a.id}" ${busy ? "disabled":""}>${[[1,"High"],[0,"Normal"],[-1,"Reserve"]].map(([rank,label])=>`<option value="${rank}" ${rank===(a.rank??0)?"selected":""}>${label}</option>`).join("")}</select></label><button class="link quotaToggle" data-go="quota:${a.id}" aria-expanded="false">Quota history</button></details></div>`;
     })
     .join("");
   const freshness = panelFreshness();
-  return `<div class="surface"><div class="sheetHead"><h2>Accounts</h2><button class="link" data-go="page3">Reset schedule ${icon("next", 13)}</button></div>${panelTabs(
+  return `<div class="surface"><div class="sheetHead"><h2>Accounts</h2><button class="link" data-go="page3">Reset schedule ${icon("next", 13)}</button></div><span class="visuallyHidden" role="status" data-roster-status></span>${panelTabs(
     panelGroupNames.map(
       (name, i) => `${name}<b>${panelCount(pools[i].length)}</b>`,
     ),
     selected,
     "group",
-  )}<div class="roster">${rows || panelEmpty(state.observed ? `No ${panelGroupNames[selected].toLowerCase()} accounts` : "Account data unavailable")}</div><div role="status">${panelEmpty(state.notice || freshness || hints[selected])}</div></div>`;
+  )}<div class="rosterFilters"><label>Search <input type="search" name="roster-search" value="${safeText(rosterSearch)}" placeholder="Account 01"></label><label>Status <select name="roster-filter">${[["all","All"],["active","Active"],["standby","Standby"],["manual","Manual off"]].map(([v,l])=>`<option value="${v}" ${rosterFilter===v?'selected':''}>${l}</option>`).join('')}</select></label><label>Sort <select name="roster-sort">${[["default","Default"],["weekly","Weekly remaining"],["session-reset","5h reset"],["weekly-reset","Weekly reset"]].map(([v,l])=>`<option value="${v}" ${rosterSort===v?'selected':''}>${l}</option>`).join('')}</select></label></div><div class="roster">${rows || panelEmpty(state.observed ? "No matching accounts" : "Account data unavailable")}</div><div role="status">${panelEmpty(state.notice || freshness || hints[selected])}</div></div>`;
+ }
+
+function updateRoster(html) {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const current = $(".roster"), fresh = template.content.querySelector(".roster");
+  const existing = new Map([...current.querySelectorAll(":scope > [data-row]")].map(row => [row.dataset.row, row]));
+  const active = document.activeElement;
+  const selected = active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : null;
+  for (const child of [...current.children]) if (!child.dataset.row) child.remove();
+  for (const node of [...fresh.children]) {
+    const old = existing.get(node.dataset.row);
+    let row = node;
+    if (old) {
+      existing.delete(node.dataset.row);
+      const open = old.querySelector("details")?.open;
+      if (open) node.querySelector("details").open = true;
+      if (old.contains(active) || open || old.outerHTML === node.outerHTML) {
+        row = old;
+        if (focusAccount === Number(old.dataset.row)) old.querySelector('details').open = true;
+        for (const selector of ['.accountSwitch', 'summary', 'details > p']) {
+          const currentPart = old.querySelector(selector), nextPart = node.querySelector(selector);
+          if (!currentPart || !nextPart || currentPart.outerHTML === nextPart.outerHTML) continue;
+          if (currentPart === active) {
+            for (const attr of [...currentPart.attributes]) if (!nextPart.hasAttribute(attr.name)) currentPart.removeAttribute(attr.name);
+            for (const attr of nextPart.attributes) currentPart.setAttribute(attr.name, attr.value);
+            if (selector === 'summary') currentPart.innerHTML = nextPart.innerHTML;
+          } else currentPart.replaceWith(nextPart);
+        }
+        const priority = old.querySelector('select[name^="priority:"]');
+        const nextPriority = node.querySelector('select[name^="priority:"]');
+        priority.disabled = nextPriority.disabled;
+        for (const [i, option] of [...priority.options].entries()) option.defaultSelected = nextPriority.options[i].defaultSelected;
+        priority.value = nextPriority.value;
+      } else old.remove();
+    }
+    if (row.parentNode === current && current.moveBefore) current.moveBefore(row, null);
+    else current.append(row);
+  }
+  for (const row of existing.values()) row.remove();
+  const surface = current.closest(".surface"), next = template.content.querySelector(".surface");
+  if (focusAccount) {
+    surface.querySelector('[name="roster-search"]').value = rosterSearch;
+    surface.querySelector('[name="roster-filter"]').value = rosterFilter;
+  }
+  for (const [i, tab] of [...surface.querySelectorAll(':scope > .views > button')].entries()) {
+    const newer = next.querySelectorAll(':scope > .views > button')[i];
+    tab.innerHTML = newer.innerHTML;
+    tab.setAttribute('aria-pressed', newer.getAttribute('aria-pressed'));
+  }
+  surface.querySelector(":scope > div[role=status]").innerHTML = next.querySelector(":scope > div[role=status]").innerHTML;
+  if (active.isConnected && document.activeElement !== active) {
+    active.focus({preventScroll:true});
+    if (selected && selected[0] != null) active.setSelectionRange(...selected);
+  }
 }
 
 const pulseMarkup = `<div class="surface" data-pulse><div class="sheetHead"><h2>Codex activity</h2>${panelTabs(["1h", "24h"], 0, "range")}</div>
@@ -385,7 +451,7 @@ const pulseMarkup = `<div class="surface" data-pulse><div class="sheetHead"><h2>
   <div class="plot" style="margin-top:14px"><span class="reveal" data-scrub data-columns="true"><svg role="img" class="chart" viewBox="0 0 364 111"></svg>${scrubMarkup}</span></div>
   <div class="axis"><span></span><span></span><span></span></div>
   <div class="trio"><div><small>Peak RPM</small><b></b></div><div><small>Pending</small><b></b></div><div><small>Tokens today</small><b></b></div></div>
-  <p class="hint" data-freshness hidden></p><div class="events"><div class="split"><b>Rotation · 7 days</b><small></small></div><div data-timeline></div></div></div>`;
+  <p class="hint" data-freshness hidden></p><div class="events"><div class="split"><b>Rotation · 7 days</b><small></small></div><div class="pulseFilters"><label>Type <select name="pulse-type"><option value="all">All types</option></select></label><label>Account <select name="pulse-account"><option value="all">All accounts</option></select></label><label>Time <select name="pulse-time"><option value="all">7 days</option><option value="3600">1 hour</option><option value="86400">24 hours</option></select></label></div><div data-timeline></div></div></div>`;
 
 function updatePulse(panel) {
   const now = panelNow(), history = panelHistory(true, now);
@@ -427,15 +493,29 @@ function updatePulse(panel) {
   box.dataset.step = history.step;
   if (box.scrubRatio != null) scrubAt(box, box.scrubRatio);
 
-  const timeline = (chartHistory?.timeline ?? []).map(([at, kind, id, why]) =>
+  const timelineData = chartHistory?.timeline ?? [];
+  const typeSelect = panel.querySelector('[name="pulse-type"]'), accountSelect = panel.querySelector('[name="pulse-account"]');
+  const types = [...new Set(timelineData.map(row => row[1]))].sort();
+  const accounts = [...new Set(state.accounts.map(a => a.id))].sort((a,b) => a-b);
+  const options = (select, values, chosen, label) => {
+    const html = `<option value="all">${label}</option>` + values.map(([v,l]) => `<option value="${safeText(v)}">${safeText(l)}</option>`).join('');
+    if (select.optionsMarkup !== html) { select.innerHTML = html; select.optionsMarkup = html; }
+    select.value = chosen;
+  };
+  options(typeSelect, types.map(x => [x,x]), pulseType, 'All types');
+  options(accountSelect, accounts.map(x => [x,`Account ${pad(x)}`]), pulseAccount, 'All accounts');
+  panel.querySelector('[name="pulse-time"]').value = pulseTime;
+  const filtered = timelineData.filter(([at,kind,id]) => (pulseType === 'all' || kind === pulseType) && (pulseAccount === 'all' || String(id) === pulseAccount) && (pulseTime === 'all' || at >= now - Number(pulseTime)));
+  const timeline = filtered.map(([at, kind, id, why]) =>
     `<div class="split"><time>${panelTime(at, true)}</time><span>${id ? 'A'+pad(id)+' · ' : ''}${safeText(kind)}</span><small>${safeText(why)}</small></div>`).join('');
-  const events = !timeline && (chartHistory?.changes ?? [])
+  const filtersActive = pulseType !== 'all' || pulseAccount !== 'all' || pulseTime !== 'all';
+  const events = !timelineData.length && !filtersActive && (chartHistory?.changes ?? [])
     .filter(([t]) => t >= history.start && t <= now)
     .sort((a, b) => b[0] - a[0])
     .map(([t, from, to]) => `<div class="split"><span class="flex"><time>${time(t)}</time><i class="dot accent"></i>${to > from ? "Scaled up" : to < from ? "Scaled down" : "Rotated"}</span><b>${from} to ${to}</b></div>`).join('');
   const rows = panel.querySelector("[data-timeline]");
   const html = (state.history_error ? panelEmpty("Activity storage unavailable") : "") +
-    (timeline || events || panelEmpty("No recent changes"));
+    (timeline || events || panelEmpty(filtersActive ? "No matching events" : "No recent changes"));
   if (rows.markup !== html) {
     rows.innerHTML = html;
     rows.markup = html;
@@ -448,10 +528,8 @@ function orbit() {
   const standby = ready.length + waiting.length + unknown.length,
     max = state.config.auto ? state.config.max_slots : state.config.target,
     now = panelNow();
-  const resets = state.accounts
-    .filter((a) => Number.isFinite(a.reset_at) && a.reset_at > now)
-    .sort((a, b) => a.reset_at - b.reset_at || a.id - b.id)
-    .slice(0, 3);
+  const resets = state.accounts.flatMap(a => [[a.reset_at, '5h'], [a.weekly_reset_at, 'Weekly']].filter(([at]) => Number.isFinite(at)).map(([at, window]) => ({...a, at, window})))
+    .sort((a,b) => a.at - b.at || a.id - b.id);
   const freshness = panelFreshness();
-  return `<div class="surface"><div class="sheetHead"><h2>Standby pool</h2><small>${panelCount(standby)} accounts</small></div><div class="flex"><div class="dial">${panelTicks(60, "100%", standby ? Math.round((60 * ready.length) / standby) : 0)}<div class="center"><b>${panelCount(ready.length)}</b><small>ready now</small></div></div><div class="orbitList">${[1, 2].map((j) => `<button class="split" data-go="group${j}"><span class="flex"><i class="dot ${j === 1 ? "accent" : "muted"}"></i>${panelGroupNames[j]}</span><b class="flex">${panelCount(pools[j].length)} ${icon("next", 13)}</b></button>`).join("")}<button class="split muted" data-go="group3" style="padding:9px 26px 9px 5px">Unknown <b>${panelCount(unknown.length)}</b></button></div></div><div class="split" style="margin-top:19px"><b>${panelCount(active.length)} active / ${max} ${state.config.auto ? "max" : "target"}</b><small>${panelNumber(state.rpm)} RPM</small></div><div class="rail">${Array.from({ length: max }, (_, i) => `<i class="${i < active.length ? "on" : ""}"></i>`).join("")}</div>${freshness ? panelEmpty(freshness) : ""}<div class="events"><b>Upcoming resets</b>${resets.length ? resets.map((a, i) => `<button class="countdown" style="width:100%" data-go="id${a.id}"><i class="dot ${i === 0 ? "accent" : "muted"}"></i>Account ${pad(a.id)} <small>${a.active ? "Active" : "Standby"}</small><time>${panelReset(a.reset_at, now)}</time>${icon("next", 14)}</button>`).join("") : panelEmpty(state.observed ? "No upcoming resets" : "Reset schedule unavailable")}</div></div>`;
+  return `<div class="surface"><div class="sheetHead"><h2>Standby pool</h2><small>${panelCount(standby)} accounts</small></div><div class="flex"><div class="dial">${panelTicks(60, "100%", standby ? Math.round((60 * ready.length) / standby) : 0)}<div class="center"><b>${panelCount(state.ready_count ?? ready.length)}</b><small>ready now</small></div></div><div class="orbitList">${[1, 2].map((j) => `<button class="split" data-go="group${j}"><span class="flex"><i class="dot ${j === 1 ? "accent" : "muted"}"></i>${panelGroupNames[j]}</span><b class="flex">${panelCount(pools[j].length)} ${icon("next", 13)}</b></button>`).join("")}<button class="split muted" data-go="group3" style="padding:9px 26px 9px 5px">Unknown <b>${panelCount(unknown.length)}</b></button></div></div><div class="split" style="margin-top:19px"><b>${panelCount(active.length)} active · ${panelNumber(state.healthy)} healthy / ${max} ${state.config.auto ? "max" : "target"}</b><small>${panelNumber(state.rpm)} RPM</small></div><div class="rail">${Array.from({ length: max }, (_, i) => `<i class="${i < active.length ? "on" : ""}"></i>`).join("")}</div>${freshness ? panelEmpty(freshness) : ""}<p class="hint">${safeText(state.preview)}${state.handoff ? ` · ${safeText(state.handoff)}` : ''}</p><div class="events"><b>Reset calendar · local time</b>${resets.length ? resets.map((a, i) => `<button class="countdown" style="width:100%" data-go="id${a.id}"><i class="dot ${i === 0 ? "accent" : "muted"}"></i>Account ${pad(a.id)} <small>${a.window}${a.blocked ? ' · manual off' : ''} · ${panelTime(a.at, true)}</small><time>${panelReset(a.at, now)}</time>${icon("next", 14)}</button>`).join("") : panelEmpty(state.observed ? "Reset times unknown" : "Reset schedule unavailable")}</div></div>`;
 }

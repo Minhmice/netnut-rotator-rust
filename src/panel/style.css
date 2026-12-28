@@ -385,6 +385,11 @@ nav button[aria-current="page"] {
   margin-left: 5px;
   color: var(--hot);
 }
+.visuallyHidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.rosterFilters, .pulseFilters { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.rosterFilters label, .pulseFilters label { display: flex; flex: 1 1 90px; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted, #a9acb2); }
+.rosterFilters input, .rosterFilters select, .pulseFilters select { min-width: 0; width: 100%; padding: 6px; color: #eee; background: #24262a; border: 1px solid #555; border-radius: 5px; }
+.historyNotes { font-size: 11px; color: #b5b8be; }
 .roster {
   max-height: 328px;
   overflow-y: auto;

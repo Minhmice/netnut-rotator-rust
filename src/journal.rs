@@ -107,10 +107,32 @@ impl Journal {
             );",
         )?;
         tx.execute_batch(quota_history::SCHEMA)?;
+        for (table, column, declaration) in [
+            ("handoff", "started_at", "INTEGER"),
+            ("rotation_events", "router", "TEXT"),
+            ("quota_history", "session_reason", "TEXT"),
+            ("quota_history", "weekly_reason", "TEXT"),
+        ] {
+            let exists: bool = tx.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"
+                ),
+                [column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+                ))?;
+            }
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS rotation_events_scope ON rotation_events(router,account,at DESC,id DESC);
+            CREATE TABLE IF NOT EXISTS reserve_settings(singleton INTEGER PRIMARY KEY CHECK(singleton=1), minimum INTEGER NOT NULL CHECK(minimum BETWEEN 1 AND 8));
+            INSERT OR IGNORE INTO reserve_settings(singleton,minimum) VALUES(1,1);")?;
         let defaults = Config::default();
         if legacy {
             tx.execute(
-                "INSERT INTO settings
+                "INSERT INTO settings (singleton,url,enabled,interval,target,autostart,boosted_id,auto,min_slots,max_slots,rpm_per_slot,standby_interval)
                  SELECT singleton, url, enabled, CASE WHEN interval = 60 THEN ?1 ELSE interval END,
                         target, autostart, boosted_id, ?2, ?3, ?4, ?5, ?6
                  FROM legacy_settings",
@@ -126,7 +148,7 @@ impl Journal {
             tx.execute_batch("DROP TABLE legacy_settings;")?;
         }
         tx.execute(
-            "INSERT INTO settings VALUES (1, ?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO settings (singleton,url,enabled,interval,target,autostart,boosted_id,auto,min_slots,max_slots,rpm_per_slot,standby_interval) VALUES (1, ?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(singleton) DO NOTHING",
             params![
                 defaults.url,
@@ -216,7 +238,7 @@ impl Journal {
                 ));
             }
             tx.execute_batch(
-                "DELETE FROM rotation_events; DELETE FROM thresholds; DELETE FROM activity_rpm; DELETE FROM activity_changes;",
+                "DELETE FROM thresholds; DELETE FROM activity_rpm; DELETE FROM activity_changes;",
             )?;
         }
         tx.execute(
@@ -290,6 +312,33 @@ impl Journal {
         Ok(Activity { samples, changes })
     }
 
+    pub fn intent_started_at(&self) -> Result<Option<u64>> {
+        self.0
+            .query_row(
+                "SELECT started_at FROM handoff WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+    }
+
+    pub fn reserve_min(&self) -> Result<u8> {
+        self.0.query_row(
+            "SELECT minimum FROM reserve_settings WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn set_reserve_min(&self, min: u8) -> Result<()> {
+        self.0.execute(
+            "UPDATE reserve_settings SET minimum=?1 WHERE singleton=1",
+            [min],
+        )?;
+        Ok(())
+    }
+
     pub fn intent(&self) -> Result<Option<Intent>> {
         self.0.query_row(
             "SELECT old_id, new_id, threshold, confirmed, boosted FROM handoff WHERE singleton = 1",
@@ -308,13 +357,14 @@ impl Journal {
 
     pub fn begin(&self, intent: &Intent) -> Result<()> {
         self.0.execute(
-            "INSERT INTO handoff VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO handoff (singleton,old_id,new_id,threshold,confirmed,boosted,started_at) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 intent.old,
                 intent.new,
                 intent.threshold,
                 intent.confirmed,
-                intent.boosted
+                intent.boosted,
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
             ],
         )?;
         Ok(())

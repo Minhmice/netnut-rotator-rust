@@ -320,6 +320,65 @@ impl Drop for Fixture {
     }
 }
 
+#[tokio::test]
+async fn refresh_burst_preserves_pause_and_coalesces() {
+    use netnut_rotator_rust::runtime::Command;
+    let f = Fixture::start(&[("a", true, 90), ("b", true, 85), ("c", false, 90)], 2).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    f.state.lock().unwrap().standby_gate = Some(gate.clone());
+    let runtime = f.runtime();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (states, mut updates) =
+        tokio::sync::mpsc::unbounded_channel::<netnut_rotator_rust::runtime::Status>();
+    let drive = async {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while !f
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .contains(&Event::Quota("c".into()))
+        {
+            assert!(std::time::Instant::now() < until);
+            tokio::task::yield_now().await;
+        }
+        for i in 0..20 {
+            if i == 10 {
+                tx.send(Command::Rotation(false)).unwrap();
+            }
+            if i == 18 {
+                tx.send(Command::Interval(3600)).unwrap();
+            }
+            tx.send(Command::Refresh).unwrap();
+        }
+        gate.add_permits(1);
+        let mut checking = false;
+        loop {
+            let s = updates.recv().await.unwrap();
+            checking |= s.checking;
+            if !s.config.enabled && !s.checking && s.observed {
+                assert_eq!(s.config.interval, 3600);
+                break;
+            }
+        }
+        assert!(checking);
+        let events = f.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Quota(id) if id == "a"))
+                .count(),
+            2
+        );
+        assert!(!events.iter().any(|e| matches!(e, Event::Write(..))));
+    };
+    tokio::select! {
+        _=runtime.run(rx, |s|{let _=states.send(s.clone());})=>panic!("worker stopped"),
+        _=drive=>(),
+        _=tokio::time::sleep(std::time::Duration::from_secs(5))=>panic!("interval change postponed refresh"),
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn scheduler_scales_only_from_codex_and_keeps_standbys_cold() {
     use netnut_rotator_rust::runtime::Command;
@@ -812,9 +871,12 @@ async fn replacement_reads_back_both_writes_in_order() {
         [
             Event::Inventory(vec!["a", "b"]),
             Event::Inventory(vec!["a", "b"]),
+            Event::Inventory(vec!["a", "b"]),
             Event::Write("c".into(), true),
             Event::Inventory(vec!["a", "b", "c"]),
+            Event::Inventory(vec!["a", "b", "c"]),
             Event::Pending,
+            Event::Inventory(vec!["a", "b", "c"]),
             Event::Write("a".into(), false),
             Event::Inventory(vec!["b", "c"])
         ]
@@ -855,7 +917,10 @@ async fn accepted_enable_with_500_reconciles_after_restart_without_second_enable
         fixture.events(),
         [
             Event::Inventory(vec!["a", "b", "c"]),
+            Event::Inventory(vec!["a", "b", "c"]),
+            Event::Quota("c".into()),
             Event::Pending,
+            Event::Inventory(vec!["a", "b", "c"]),
             Event::Write("a".into(), false),
             Event::Inventory(vec!["b", "c"])
         ]
@@ -1204,12 +1269,145 @@ async fn retirement_requires_fresh_pending_read_and_holds_on_missing_or_positive
     assert_eq!(result.active, ["a", "b"]);
     let events = fixture.events();
     assert_eq!(
-        &events[events.len() - 3..],
+        &events[events.len() - 4..],
         &[
             Event::Pending,
+            Event::Inventory(vec!["a", "b", "c"]),
             Event::Write("c".into(), false),
             Event::Inventory(vec!["a", "b"])
         ]
     );
     assert_eq!(journal.intent().unwrap(), None);
+}
+
+#[tokio::test]
+async fn recovered_confirmed_handoff_never_disables_old_when_successor_depleted_or_pending_unknown()
+{
+    for (weekly, pending) in [
+        (Some(0), json!({"pending":{"byAccount":{}}})),
+        (Some(100), json!({})),
+    ] {
+        let fixture = Fixture::start(&[("a", true, 0), ("b", true, 80), ("c", true, 90)], 2).await;
+        fixture.state.lock().unwrap().weekly.insert("c", weekly);
+        fixture.state.lock().unwrap().pending.push_back(pending);
+        let journal = fixture.journal();
+        journal
+            .begin(&netnut_rotator_rust::journal::Intent {
+                old: Some("a".into()),
+                new: Some("c".into()),
+                threshold: Some(7),
+                confirmed: true,
+                boosted: false,
+            })
+            .unwrap();
+        let mut pool = Pool::default();
+        let result = pool
+            .run_cycle(&fixture.client(), &journal, &fixture.config, None)
+            .await
+            .unwrap();
+        assert_eq!(result.active, ["a", "b", "c"]);
+        assert_eq!(pool.preview_accounts(), (Some("a"), Some("c")));
+        assert!(
+            !fixture
+                .events()
+                .iter()
+                .any(|event| matches!(event, Event::Write(..)))
+        );
+        assert!(journal.intent().unwrap().is_some());
+    }
+}
+
+#[test]
+fn invalid_and_expired_standby_quotas_are_unknown_not_exhausted() {
+    use netnut_rotator_rust::{
+        engine::AccountView,
+        rotation::{Quota, QuotaWindow},
+    };
+    let mut view = AccountView {
+        id: "s".into(),
+        active: false,
+        ready: false,
+        threshold: None,
+        checked_at: Some(1),
+        quota: Quota::Known {
+            percent: f64::NAN,
+            reset_at: None,
+            weekly: Some(QuotaWindow {
+                percent: 100.0,
+                reset_at: None,
+            }),
+        },
+    };
+    assert_eq!(view.eligibility(false), "quota_missing");
+    view.quota = Quota::Known {
+        percent: 0.0,
+        reset_at: Some(1),
+        weekly: Some(QuotaWindow {
+            percent: 100.0,
+            reset_at: None,
+        }),
+    };
+    assert_eq!(view.eligibility(false), "stale");
+}
+
+#[tokio::test]
+async fn manual_off_rejects_changed_full_inventory() {
+    let f = Fixture::start(&[("a", true, 80), ("b", true, 80)], 2).await;
+    let active = vec!["a".to_string(), "b".to_string()];
+    let inventory = vec!["a".to_string(), "b".to_string(), "standby".to_string()];
+    let result = netnut_rotator_rust::engine::manual_account_checked(
+        &f.client(),
+        &f.journal(),
+        &f.config,
+        "a",
+        false,
+        &active,
+        &inventory,
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(
+        !f.events()
+            .iter()
+            .any(|event| matches!(event, Event::Write(..)))
+    );
+}
+
+#[tokio::test]
+async fn partial_drain_records_retirement_if_successor_quota_disappears() {
+    let f = Fixture::start(&[("a", true, 0), ("b", true, 80), ("c", false, 90)], 2).await;
+    f.state
+        .lock()
+        .unwrap()
+        .weekly_on_read
+        .insert("c", VecDeque::from([Some(100), Some(100), None]));
+    let journal = f.journal();
+    let result = Pool::default()
+        .run_cycle(&f.client(), &journal, &f.config, None)
+        .await
+        .unwrap();
+    assert_eq!(result.active, ["b"]);
+    assert!(journal.intent().unwrap().is_none());
+    let events = journal
+        .events(netnut_rotator_rust::engine::now_ms() / 1000)
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "Retired" && event.account.as_deref() == Some("a"))
+    );
+    assert!(!events.iter().any(|event| event.kind == "Activated"));
+}
+
+#[tokio::test]
+async fn successful_activation_clears_obsolete_preview() {
+    let f = Fixture::start(&[("a", true, 80), ("b", false, 80)], 2).await;
+    let mut pool = Pool::default();
+    let result = pool
+        .run_cycle(&f.client(), &f.journal(), &f.config, None)
+        .await
+        .unwrap();
+    assert_eq!(result.active, ["a", "b"]);
+    assert_eq!(pool.preview_accounts(), (None, None));
+    assert!(!pool.preview().contains("Propose activating"));
 }

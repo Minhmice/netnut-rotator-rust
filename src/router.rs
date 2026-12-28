@@ -123,7 +123,10 @@ impl RouterClient {
             .await
             .map_err(|_| RouterError::Transport)?;
         if !response.status().is_success() {
-            return Err(RouterError::Auth);
+            return Err(match response.status() {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => RouterError::Auth,
+                status => RouterError::Status(status),
+            });
         }
         let auth = response
             .headers()
@@ -225,7 +228,13 @@ impl RouterClient {
                 active,
             } in connections
             {
-                if provider != "codex" || id.trim().is_empty() || matches!(id.as_str(), "." | "..")
+                if provider != "codex"
+                    || id.trim() != id
+                    || id.is_empty()
+                    || matches!(id.as_str(), "." | "..")
+                    || id
+                        .chars()
+                        .any(|c| c.is_control() || matches!(c, '/' | '\\'))
                 {
                     return Err(RouterError::InvalidResponse);
                 }
@@ -271,34 +280,32 @@ impl RouterClient {
         if !self.inventory.lock().await.contains_key(id) {
             return Quota::Unknown;
         }
-        let (quota, limited) = self.read_quota(id).await;
+        let (quota, reason) = self.read_quota(id).await;
         if let Some(readings) = self.readings.lock().unwrap().as_mut() {
             readings.push(crate::journal::quota_history::Reading {
                 account: id.to_owned(),
                 at: crate::engine::now_ms() / 1000,
-                quota: if limited { Quota::Unknown } else { quota },
+                quota,
+                reason,
             });
         }
         quota
     }
 
-    async fn read_quota(&self, id: &str) -> (Quota, bool) {
+    async fn read_quota(&self, id: &str) -> (Quota, Option<&'static str>) {
         let mut url = self.endpoint(&["api", "usage", id]);
         url.query_pairs_mut().append_pair("force", "1");
-        let Ok(response) = self.request(Method::GET, url, None).await else {
-            return (Quota::Unknown, false);
+        let response = match self.request(Method::GET, url, None).await {
+            Ok(response) => response,
+            Err(RouterError::Auth) => return (Quota::Unknown, Some("auth")),
+            Err(RouterError::Status(StatusCode::TOO_MANY_REQUESTS)) => {
+                return (Quota::Unknown, Some("rate_limited"));
+            }
+            Err(RouterError::Status(_)) => return (Quota::Unknown, Some("http_error")),
+            Err(_) => return (Quota::Unknown, Some("network")),
         };
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            return (
-                Quota::Known {
-                    percent: 0.0,
-                    reset_at: None,
-                    weekly: None,
-                },
-                true,
-            );
-        }
-        let quota = match response.status() {
+        match response.status() {
+            StatusCode::TOO_MANY_REQUESTS => (Quota::Unknown, Some("rate_limited")),
             StatusCode::UNAUTHORIZED => {
                 // A generic dashboard 401 or a transient refresh failure is not an account fault.
                 if let Ok(body) = response.json::<Value>().await
@@ -308,20 +315,23 @@ impl RouterClient {
                         )
                     })
                 {
-                    Quota::AccountFault
+                    (Quota::AccountFault, Some("account_fault"))
                 } else {
-                    Quota::Unknown
+                    (Quota::Unknown, Some("auth"))
                 }
             }
-            status if status.is_success() => response
+            StatusCode::FORBIDDEN => (Quota::Unknown, Some("auth")),
+            status if status.is_success() => match response
                 .json::<QuotaResponse>()
                 .await
                 .ok()
                 .and_then(parse_quota)
-                .unwrap_or(Quota::Unknown),
-            _ => Quota::Unknown,
-        };
-        (quota, false)
+            {
+                Some(quota) => (quota, None),
+                None => (Quota::Unknown, Some("invalid_response")),
+            },
+            _ => (Quota::Unknown, Some("http_error")),
+        }
     }
 
     pub async fn usage(&self) -> Result<UsageSample, RouterError> {
@@ -354,6 +364,15 @@ impl RouterClient {
     }
 
     pub async fn set_active(&self, id: &str, active: bool) -> Result<(), RouterError> {
+        self.set_active_if(id, active, || true).await
+    }
+
+    pub(crate) async fn set_active_if(
+        &self,
+        id: &str,
+        active: bool,
+        allow: impl FnOnce() -> bool,
+    ) -> Result<(), RouterError> {
         let mut authorized = self.inventory.lock().await;
         let Some(&previous) = authorized.get(id) else {
             return Err(RouterError::InventoryGuard);
@@ -363,10 +382,10 @@ impl RouterClient {
         {
             return Err(RouterError::InventoryGuard);
         }
-        // Quota checks can outlive the inventory that authorized the activation.
+        // Quota and pending checks can outlive the inventory that authorized the write.
         // Compare under the same lock and consume the authorization even on failure.
         let snapshot = std::mem::take(&mut *authorized);
-        if active && self.read_inventory(None).await? != snapshot {
+        if self.read_inventory(None).await? != snapshot || !allow() {
             return Err(RouterError::InventoryGuard);
         }
         let response = self

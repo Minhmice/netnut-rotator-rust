@@ -1,6 +1,47 @@
 use netnut_rotator_rust::rotation::{Account, Decision, DecisionInput, Quota, QuotaWindow, decide};
 use std::collections::HashMap;
 
+#[test]
+fn reserve_shortage_distinguishes_unknown() {
+    use netnut_rotator_rust::alerts::reserve_shortage;
+    assert_eq!(reserve_shortage(1, 1, 2), None);
+    assert_eq!(reserve_shortage(1, 0, 2), Some(true));
+    assert_eq!(reserve_shortage(2, 9, 2), Some(false));
+}
+
+#[test]
+fn preview_uses_same_policy() {
+    use netnut_rotator_rust::rotation::preview;
+    let accounts = [
+        active("a", known(50.0, None), 10),
+        standby("b", known(21.0, None)),
+    ];
+    let input = input(&accounts, 2);
+    assert_eq!(preview(&input, &HashMap::new()), decide(&input));
+}
+
+#[test]
+fn standby_eligibility_distinguishes_unknown_and_manual_off() {
+    use netnut_rotator_rust::engine::AccountView;
+    let mut view = AccountView {
+        id: "account".into(),
+        active: false,
+        quota: Quota::Unknown,
+        ready: false,
+        threshold: None,
+        checked_at: None,
+    };
+    assert_eq!(view.eligibility(false), "unread");
+    assert_eq!(view.eligibility(true), "manual_off");
+    view.checked_at = Some(1);
+    assert_eq!(view.eligibility(false), "quota_missing");
+    view.quota = known(20.0, None);
+    assert_eq!(view.eligibility(false), "insufficient_quota");
+    view.quota = known(21.0, None);
+    view.ready = true;
+    assert_eq!(view.eligibility(false), "ready");
+}
+
 fn known(percent: f64, reset_at: Option<i64>) -> Quota {
     with_weekly(percent, reset_at, Some(100.0))
 }

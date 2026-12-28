@@ -2,7 +2,7 @@ use crate::{rotation::Quota, runtime::Status};
 
 const COOLDOWN: u64 = 600;
 const RULES: [(u64, &str); 4] = [
-    (0, "No verified standby account is ready."),
+    (0, "Verified standby reserve is below the minimum."),
     (
         120,
         "9Router has been unreachable or unavailable for at least two minutes.",
@@ -74,9 +74,20 @@ impl Alerts {
     }
 }
 
+pub fn reserve_shortage(ready: usize, unknown: usize, minimum: u8) -> Option<bool> {
+    let minimum = usize::from(minimum);
+    if ready >= minimum {
+        Some(false)
+    } else if ready.saturating_add(unknown) < minimum {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 fn conditions(status: &Status) -> [Option<bool>; 4] {
-    let mut ready = false;
-    let mut standby_unknown = false;
+    let mut ready = 0;
+    let mut standby_unknown = 0;
     let mut auth_fault = false;
     let mut auth_unknown = false;
     if status.observed {
@@ -87,8 +98,17 @@ fn conditions(status: &Status) -> [Option<bool>; 4] {
         {
             let unknown = account.quota == Quota::Unknown;
             if !account.active {
-                ready |= account.ready;
-                standby_unknown |= account.checked_at.is_none() || unknown;
+                if account.ready && account.fresh(status.config.standby_interval) {
+                    ready += 1;
+                } else if account.checked_at.is_none_or(|at| {
+                    crate::engine::now_ms() / 1000
+                        >= at.saturating_add(status.config.standby_interval)
+                }) || matches!(
+                    account.eligibility(false),
+                    "unread" | "stale" | "quota_missing"
+                ) {
+                    standby_unknown += 1;
+                }
             }
             auth_fault |= account.quota == Quota::AccountFault;
             auth_unknown |= unknown;
@@ -106,7 +126,11 @@ fn conditions(status: &Status) -> [Option<bool>; 4] {
         None
     };
     [
-        (status.observed && (ready || !standby_unknown)).then_some(!ready),
+        if status.observed && !status.stale && status.config.enabled {
+            reserve_shortage(ready, standby_unknown, status.reserve_min)
+        } else {
+            None
+        },
         offline,
         (status.observed && (auth_fault || !auth_unknown)).then_some(auth_fault),
         excess,
@@ -187,6 +211,9 @@ mod tests {
         let mut status = Status::default();
         assert_eq!(conditions(&status)[0], None);
         status.observed = true;
+        status.stale = false;
+        status.config.enabled = true;
+        status.reserve_min = 1;
         status.accounts = [crate::engine::AccountView {
             id: String::new(),
             active: false,
@@ -199,6 +226,9 @@ mod tests {
         assert_eq!(conditions(&status)[0], None);
         std::sync::Arc::make_mut(&mut status.accounts)[0].quota = Quota::AccountFault;
         std::sync::Arc::make_mut(&mut status.accounts)[0].checked_at = Some(0);
+        assert_eq!(conditions(&status)[0], None);
+        std::sync::Arc::make_mut(&mut status.accounts)[0].checked_at =
+            Some(crate::engine::now_ms() / 1000);
         assert_eq!(conditions(&status)[0], Some(true));
         assert_eq!(conditions(&status)[2], Some(true));
     }

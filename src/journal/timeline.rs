@@ -3,6 +3,7 @@ use rusqlite::{Result, params};
 use super::Journal;
 
 const RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
+const MARKER_RETENTION_SECONDS: u64 = 30 * 24 * 60 * 60;
 const EVENT_LIMIT: usize = 100;
 
 pub(super) const SCHEMA: &str = "
@@ -33,7 +34,7 @@ impl Journal {
         reason: &str,
     ) -> Result<()> {
         self.0.execute(
-            "INSERT INTO rotation_events (at, kind, account, reason) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO rotation_events (at, kind, account, reason, router) SELECT ?1, ?2, ?3, ?4, url FROM settings WHERE singleton=1",
             params![at, kind, account, reason],
         )?;
         Ok(())
@@ -43,7 +44,7 @@ impl Journal {
         self.0
             .prepare(
                 "SELECT at, kind, account, reason FROM rotation_events
-                 WHERE at BETWEEN ?1 AND ?2 ORDER BY at DESC, id DESC LIMIT ?3",
+                 WHERE router=(SELECT url FROM settings WHERE singleton=1) AND at BETWEEN ?1 AND ?2 ORDER BY at DESC, id DESC LIMIT ?3",
             )?
             .query_map(
                 params![now.saturating_sub(RETENTION_SECONDS), now, EVENT_LIMIT],
@@ -62,7 +63,7 @@ impl Journal {
     pub(crate) fn prune_events(&self, now: u64) -> Result<()> {
         self.0.execute(
             "DELETE FROM rotation_events WHERE at < ?1",
-            [now.saturating_sub(RETENTION_SECONDS)],
+            [now.saturating_sub(MARKER_RETENTION_SECONDS)],
         )?;
         Ok(())
     }
@@ -92,7 +93,7 @@ mod tests {
         assert_eq!(events[0].reason, "retained");
 
         journal.prune_events(now).unwrap();
-        assert!(journal.events(boundary - 1).unwrap().is_empty());
+        assert_eq!(journal.events(boundary - 1).unwrap()[0].reason, "expired");
         assert_eq!(journal.events(now + 1).unwrap()[0].reason, "future");
         assert_eq!(journal.events(now).unwrap().len(), 1);
     }

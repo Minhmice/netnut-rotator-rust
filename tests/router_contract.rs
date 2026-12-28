@@ -82,6 +82,81 @@ fn usage_distinguishes_zero_from_unavailable() {
 }
 
 #[test]
+fn malformed_optional_usage_does_not_hide_valid_counters() {
+    for pending in [
+        json!(false),
+        json!({"byAccount": []}),
+        json!({"byAccount": {"a": 0}}),
+    ] {
+        let sample = parse_usage(
+            &json!({"totalPromptTokens": 2, "totalCompletionTokens": 3, "pending": pending}),
+        );
+        assert_eq!(sample.tokens, Some(5));
+        assert_eq!(sample.pending, None);
+    }
+    assert_eq!(
+        parse_usage(&json!({"byProvider": false})).codex_requests,
+        None
+    );
+}
+
+#[tokio::test]
+async fn invalid_inventory_never_authorizes_writes() {
+    let mode = Arc::new(AtomicUsize::new(0));
+    let puts = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/api/auth/login", post(|| async { ([ ("set-cookie", "auth_token=fixture") ], "") }))
+        .route("/api/providers/client", get(|State((mode, _)): State<(Arc<AtomicUsize>, Arc<AtomicUsize>)>| async move {
+            match mode.load(Ordering::Relaxed) {
+                0 => Json(json!({"connections": [{"id":"a", "provider":"codex", "isActive":false}], "pagination":{"page":2,"total":1,"totalPages":1}})),
+                1 => Json(json!({"connections": [{"id":"a/b", "provider":"codex", "isActive":false}], "pagination":{"page":1,"total":1,"totalPages":1}})),
+                _ => Json(json!({"connections": [], "pagination":{"page":1,"total":1,"totalPages":2}})),
+            }
+        }))
+        .route("/api/providers/a", put(|State((_, puts)): State<(Arc<AtomicUsize>, Arc<AtomicUsize>)>| async move {
+            puts.fetch_add(1, Ordering::Relaxed);
+            StatusCode::OK
+        }))
+        .with_state((mode.clone(), puts.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = RouterClient::new(&format!("http://{addr}"), "fixture").unwrap();
+    for value in 0..3 {
+        mode.store(value, Ordering::Relaxed);
+        assert!(client.inventory().await.is_err());
+        assert!(client.set_active("a", true).await.is_err());
+    }
+    assert_eq!(puts.load(Ordering::Relaxed), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn changed_inventory_blocks_deactivation() {
+    let puts = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/api/auth/login", post(|| async { ([ ("set-cookie", "auth_token=fixture") ], "") }))
+        .route("/api/providers/client", get(|State((_, reads)): State<(Arc<AtomicUsize>, Arc<AtomicUsize>)>| async move {
+            let changed = reads.fetch_add(1, Ordering::Relaxed) != 0;
+            Json(json!({"connections": [{"id":"a", "provider":"codex", "isActive":true}, {"id":"b", "provider":"codex", "isActive":changed}], "pagination":{"page":1,"total":2,"totalPages":1}}))
+        }))
+        .route("/api/providers/a", put(|State((puts, _)): State<(Arc<AtomicUsize>, Arc<AtomicUsize>)>| async move {
+            puts.fetch_add(1, Ordering::Relaxed);
+            StatusCode::OK
+        }))
+        .with_state((puts.clone(), reads));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = RouterClient::new(&format!("http://{addr}"), "fixture").unwrap();
+    client.inventory().await.unwrap();
+    assert!(client.set_active("a", false).await.is_err());
+    assert_eq!(puts.load(Ordering::Relaxed), 0);
+    server.abort();
+}
+
+#[test]
 fn url_limits_unencrypted_login_to_loopback() {
     for url in [
         "http://127.0.0.1:9000",
@@ -160,14 +235,7 @@ async fn complete_inventory_authorizes_only_codex_and_mutation_is_not_retried() 
     ));
     assert!(matches!(client.quota("b").await, Quota::Unknown));
     broken.store(2, Ordering::Relaxed);
-    assert!(matches!(
-        client.quota("b").await,
-        Quota::Known {
-            percent: 0.0,
-            weekly: None,
-            ..
-        }
-    ));
+    assert_eq!(client.quota("b").await, Quota::Unknown);
     broken.store(3, Ordering::Relaxed);
     assert!(matches!(client.quota("b").await, Quota::Unknown));
     broken.store(4, Ordering::Relaxed);

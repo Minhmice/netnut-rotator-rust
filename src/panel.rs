@@ -65,12 +65,38 @@ impl Labels {
                 Quota::Known { percent, reset_at, .. } if (0.0..=100.0).contains(&percent) => (Some((percent * 10.0).round()/10.0), reset_at),
                 _ => (None,None),
             };
-            json!({"id":id,"active":a.active,"blocked":s.blocked.contains(&a.id),"ready":!s.blocked.contains(&a.id) && s.observed && a.ready,"threshold":a.threshold,
+            let weekly=a.quota.weekly();
+            let blocked=s.blocked.contains(&a.id);
+            let fresh=a.fresh(if a.active {cfg.interval} else {cfg.standby_interval});
+            let estimate=s.weekly_estimates.get(&a.id).filter(|_|s.observed && !s.stale && fresh);
+            let eligibility=if !blocked && !a.active && a.checked_at.is_some() && !fresh {"stale"} else {a.eligibility(blocked)};
+            json!({"id":id,"active":a.active,"blocked":blocked,"ready":!blocked && s.observed && a.ready && fresh,"threshold":a.threshold,
+                "weekly_percent":weekly.map(|w|w.percent),"weekly_reset_at":weekly.and_then(|w|w.reset_at),
+                "weekly_eta":estimate.map(|e|e.0),"confidence":estimate.map(|e|e.1),"eligibility":eligibility,
                 "rank":s.ranks.get(&a.id).copied().unwrap_or(0),"eta":s.estimates.get(&a.id),
                 "checked_at":a.checked_at,"percent":percent,"reset_at":reset_at,"fault":a.quota == Quota::AccountFault})
         }).collect();
+        let counts = s.observed.then(|| s.pool_counts());
+        let preview = if !s.observed || s.stale {
+            "Waiting for fresh data".to_owned()
+        } else if !s.config.enabled {
+            "Rotation paused".to_owned()
+        } else {
+            let mut text = s.preview.clone();
+            for (action, id) in [
+                ("off", &s.preview_accounts.0),
+                ("on", &s.preview_accounts.1),
+            ] {
+                if let Some(number) = id.as_ref().and_then(|id| self.numbers.get(id)) {
+                    text.push_str(&format!(" · {action} A{number:02}"));
+                }
+            }
+            text
+        };
         json!({"accounts":accounts,"connected":s.connected,"observed":s.observed,"stale":s.stale,
             "scale":s.scale,"mask":s.mask,
+            "healthy":counts.map(|c|c.0),"ready_count":counts.map(|c|c.1),"reserve_min":s.reserve_min,
+            "preview":preview,"handoff":s.handoff,
             "switching":s.switching,"notice":s.account_notice,
             "tokens":s.codex_tokens,"rpm":s.codex_rpm,"pending":s.pending,"desired":s.desired,
             "history_error":s.history_error,"reason":s.reason,"checking":s.checking,
@@ -129,6 +155,25 @@ impl HistoryScope {
         };
         Some((scope, revision.parse().ok()?))
     }
+}
+
+fn dispatch_update(
+    old: &str,
+    previous: Option<&str>,
+    data: &str,
+    history: Option<&str>,
+    send: impl FnOnce(&str) -> bool,
+) -> bool {
+    if old == data && previous == history {
+        return false;
+    }
+    let next = if old == data { "null" } else { data };
+    let chart = if previous == history {
+        "null"
+    } else {
+        history.unwrap_or("null")
+    };
+    send(&format!("updatePanel({next},{chart})"))
 }
 
 fn dimensions(compact: bool) -> (f64, f64) {
@@ -386,7 +431,7 @@ impl Panel {
         self.window.set_inner_size(size);
         self.window.set_outer_position(pos);
     }
-    pub fn show(&mut self, status: &Status, compact: bool) {
+    pub fn show(&mut self, status: &Status, compact: bool, smoke: bool) {
         if self.ready {
             return;
         }
@@ -399,7 +444,7 @@ impl Panel {
             .labels
             .history(status, self.history_scope, self.history_revision);
         let _ = self.view.evaluate_script(&format!(
-            "receive({},{compact},{},{},{})",
+            "window.__smoke={smoke};receive({},{compact},{},{},{})",
             self.snapshot,
             cfg!(windows),
             self.pinned,
@@ -447,27 +492,15 @@ impl Panel {
         let history = self
             .labels
             .history(status, self.history_scope, self.history_revision);
-        let data_changed = data != self.snapshot;
-        let history_changed = history != self.history;
-        if data_changed || history_changed {
-            let next = if data_changed { &data } else { "null" };
-            let chart = if history_changed {
-                history.as_deref().unwrap_or("null")
-            } else {
-                "null"
-            };
-            if self
-                .view
-                .evaluate_script(&format!("updatePanel({next},{chart})"))
-                .is_ok()
-            {
-                if data_changed {
-                    self.snapshot = data;
-                }
-                if history_changed {
-                    self.history = history;
-                }
-            }
+        if dispatch_update(
+            &self.snapshot,
+            self.history.as_deref(),
+            &data,
+            history.as_deref(),
+            |script| self.view.evaluate_script(script).is_ok(),
+        ) {
+            self.snapshot = data;
+            self.history = history;
         }
     }
 }
@@ -539,6 +572,74 @@ mod tests {
         assert!(!v.to_string().contains("private.example"));
         assert_eq!(menu_action("quit"), None);
         assert_eq!(menu_action("target:2;quit"), None);
+    }
+    #[test]
+    fn ipc_budgets_cover_roster_overview_and_pulse() {
+        use netnut_rotator_rust::journal::{Activity, Event};
+        use std::sync::Arc;
+        let now = crate::desktop::unix_now();
+        let mut status = Status {
+            observed: true,
+            connected: true,
+            ..Default::default()
+        };
+        status.accounts = (0..32)
+            .map(|i| AccountView {
+                id: format!("id-{i}"),
+                active: i < 4,
+                ready: i >= 4,
+                quota: Quota::Known {
+                    percent: 95.5,
+                    reset_at: Some(now as i64 + 3600),
+                    weekly: Some(netnut_rotator_rust::rotation::QuotaWindow {
+                        percent: 80.,
+                        reset_at: Some(now as i64 + 36000),
+                    }),
+                },
+                threshold: None,
+                checked_at: Some(now),
+            })
+            .collect();
+        status.activity = Arc::new(Activity {
+            samples: (0..1440).rev().map(|i| (now - i * 60, Some(18))).collect(),
+            changes: vec![],
+        });
+        status.timeline = (0..100)
+            .map(|i| Event {
+                at: now - 3600 * i,
+                kind: "Activated".into(),
+                account: Some("id-0".into()),
+                reason: "Weekly exhausted".into(),
+            })
+            .collect();
+        let mut labels = Labels::default();
+        let data = labels.snapshot(&status).to_string();
+        for (scope, cap) in [
+            (HistoryScope::None, 11500),
+            (HistoryScope::Overview, 13000),
+            (HistoryScope::Hour, 18000),
+            (HistoryScope::Day, 41000),
+        ] {
+            let history = labels.history(&status, scope, 1);
+            let measure = |old, previous, next| {
+                let mut count = (0, 0);
+                dispatch_update(old, previous, next, history.as_deref(), |script| {
+                    count.0 += 1;
+                    count.1 += script.len();
+                    true
+                });
+                count
+            };
+            let (sends, bytes) = measure("", None, &data);
+            eprintln!("IPC cap={cap} sends={sends} bytes={bytes}");
+            assert_eq!(sends, 1);
+            assert!(bytes <= cap, "{bytes} bytes > {cap}");
+            assert_eq!(measure(&data, history.as_deref(), &data), (0, 0));
+            assert_eq!(
+                measure(&data, history.as_deref(), "{\"rpm\":1}"),
+                (1, "updatePanel({\"rpm\":1},null)".len())
+            );
+        }
     }
     #[test]
     fn history_only_sends_data_for_selected_scope() {

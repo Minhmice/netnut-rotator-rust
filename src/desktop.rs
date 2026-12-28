@@ -21,6 +21,12 @@ use tray_icon::{
 const TITLE: &str = "Netnut Rotator";
 pub(crate) enum Update {
     Action(MenuEvent),
+    Started,
+    Downloaded(
+        u64,
+        Result<Option<crate::update::DownloadedUpdate>, crate::update::UpdateError>,
+    ),
+    Install(bool, bool),
     State(Box<Status>),
     Toggle(tray_icon::Rect),
     Show,
@@ -47,8 +53,14 @@ fn summary(s: &Status) -> String {
     } else {
         "—".into()
     };
+    let health = if s.observed {
+        let (healthy, ready) = s.pool_counts();
+        format!("{healthy} healthy · {ready} ready")
+    } else {
+        "— healthy · — ready".into()
+    };
     format!(
-        "{active}/{} Codex   ·   {} tokens   ·   {} RPM{}",
+        "{active}/{} Codex · {health} · {} tokens · {} RPM{}",
         s.desired,
         metric(s.codex_tokens),
         s.codex_rpm.map_or("—".into(), |n| n.to_string()),
@@ -147,6 +159,9 @@ fn message(text: &str) -> MessageDialog {
 pub fn run(
     runtime: Runtime,
     background: bool,
+    data: std::path::PathBuf,
+    smoke: bool,
+    mut trial: Option<crate::update::install::Trial>,
     #[cfg(windows)] activation: Arc<crate::activation::Activation>,
 ) -> Result<(), Box<dyn Error>> {
     let mut events = EventLoopBuilder::<Update>::with_user_event().build();
@@ -162,7 +177,7 @@ pub fn run(
         .set_args(&["--background"])
         .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
         .build()?;
-    let login_enabled = startup.is_enabled().unwrap_or(false);
+    let login_enabled = !smoke && startup.is_enabled().unwrap_or(false);
     // Upgrade the old sign-in command without enabling a disabled login item.
     if login_enabled && !background && env::var_os("NETNUT_DATA_DIR").is_none() {
         if let Err(error) = startup.enable() {
@@ -224,6 +239,10 @@ pub fn run(
     )?;
     let cadence = Submenu::with_items("Quota polling", true, &[&interval.menu, &standby.menu])?;
     let login = CheckMenuItem::with_id("login", "Open at sign-in", true, login_enabled, None);
+    let mut updates = crate::desktop_updates::Updates::new(
+        data.clone(),
+        smoke || env::var_os("NETNUT_DATA_DIR").is_some(),
+    )?;
     let menu = Menu::with_items(&[
         &stats,
         &quotas,
@@ -234,6 +253,7 @@ pub fn run(
         &cadence,
         &PredefinedMenuItem::separator(),
         &login,
+        &updates.menu,
         &MenuItem::with_id("quit", "Quit", true, None),
     ])?;
     let builder = TrayIconBuilder::new()
@@ -272,10 +292,13 @@ pub fn run(
     let mut dismissed = None::<std::time::Instant>;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let worker = std::thread::Builder::new().name("netnut-engine".into()).spawn(move || {
+        if smoke {return;}
+        if start_rx.recv().is_err(){return;}
         executor.block_on(async move {
             tokio::select! {
                 _ = shutdown => (),
@@ -287,10 +310,15 @@ pub fn run(
     let mut alerts = netnut_rotator_rust::alerts::Alerts::default();
     let started = std::time::Instant::now();
     let mut initialized = false;
-    let mut failure = None;
+    let mut failure: Option<Box<dyn Error>> = None;
+    let mut stopping = false;
+    let mut running = false;
+    let mut smoke_complete = false;
     events.run_return(|event, target_loop, flow| {
         if matches!(flow, ControlFlow::ExitWithCode(_)) { return; }
-        *flow = ControlFlow::Wait;
+        if running && !stopping && updates.next.is_some_and(|at|std::time::Instant::now()>=at) {updates.check(panel_proxy.clone());}
+        *flow=if running && !stopping {updates.next.map_or(ControlFlow::Wait,ControlFlow::WaitUntil)} else {ControlFlow::Wait};
+        if stopping && !matches!(event,Event::UserEvent(Update::Install(..))) {return;}
         #[cfg(windows)]
         let event = if matches!(event, Event::UserEvent(Update::Activate)) {
             let _ = activation.acknowledge();
@@ -302,11 +330,31 @@ pub fn run(
                     match builder.build() {
                         Ok(icon) => {
                             tray = Some(icon);
-                            if !background { let _ = panel_proxy.send_event(Update::Show); }
+                            let _=panel_proxy.send_event(Update::Started);
                         }
-                        Err(error) => { failure = Some(error); *flow = ControlFlow::Exit; }
+                        Err(error) => { failure = Some(error.into()); *flow = ControlFlow::Exit; }
                     }
                 }
+            }
+            Event::UserEvent(Update::Started)=>{
+                if let Some(t)=trial.take() && let Err(e)=t.commit(){failure=Some(e);*flow=ControlFlow::Exit;return;}
+                running=true;
+                if !smoke {let _=start_tx.send(());}
+                if !background {let _=panel_proxy.send_event(Update::Show);}
+                if updates.next.is_some(){updates.check(panel_proxy.clone());*flow=ControlFlow::WaitUntil(updates.next.unwrap());}
+            }
+            Event::UserEvent(Update::Downloaded(generation,result))=>updates.received(generation,result),
+            Event::UserEvent(Update::Install(safe,relaunch))=>{
+                if safe {
+                    if let Some(package)=updates.staged.take() && let Err(e)=crate::update::install::begin(&data,&package,relaunch){
+                        message(&format!("Cannot start update: {e}. Reopen the application.")).show();
+                        failure=Some(e);
+                    }
+                    *flow=ControlFlow::Exit;
+                }else if relaunch {
+                    stopping=false;
+                    message("Finish the active handoff before installing the update.").show();
+                }else{*flow=ControlFlow::Exit;}
             }
             Event::Reopen { .. } | Event::UserEvent(Update::Show) | Event::UserEvent(Update::Toggle(_)) => {
                 let rect = if let Event::UserEvent(Update::Toggle(rect)) = event {
@@ -341,7 +389,12 @@ pub fn run(
             Event::UserEvent(Update::Panel(id, request)) => {
                 let Some(p) = panel.as_mut().filter(|p| p.id()==id) else {return;};
                 match request.as_str() {
-                    "ready" => p.show(&current, compact),
+                    "ready" => p.show(&current, compact,smoke),
+                    "rendered" if smoke && tray.is_some() && running =>{smoke_complete=true;*flow=ControlFlow::Exit;}
+                    _ if smoke=>(),
+                    key if key.starts_with("reserve:")=>{
+                        if let Ok(n @ 1..=8)=key[8..].parse::<u8>(){let _=tx.send(Command::Reserve(n));}
+                    }
                     key if key.starts_with("history:") => {
                         if let Some((scope, revision)) = crate::panel::HistoryScope::from_request(key) {
                             p.select_history(&current, scope, revision);
@@ -375,9 +428,14 @@ pub fn run(
                             }
                         }
                     }
-                    key if key.starts_with("on:") || key.starts_with("off:") => {
-                        if let Some(account) = key.split_once(':').and_then(|(_,n)|n.parse().ok()).and_then(|n|p.account(n)) {
-                            let _ = tx.send(Command::Account(account,key.starts_with("on:")));
+                    key if key.starts_with("on:") || key.starts_with("prepareOff:") => {
+                        if let Some(number)=key.split_once(':').and_then(|(_,n)|n.parse().ok()) && let Some(account)=p.account(number) {
+                            if key.starts_with("on:") {
+                                if current.accounts.iter().any(|a|a.id==account){let _=tx.send(Command::Account(account,true));}
+                            } else if let Some(request)=current.disable_request(&account) {
+                                let text=format!("Turn off Account {number:02}?\n\n{} active, {} healthy and {} verified standby left. Rotation is {}. Replacement is not guaranteed. This account stays off until you re-enable it.",current.active.len()-1,request.healthy_after,request.reserves,if request.enabled{"on"}else{"paused"});
+                                if message(&text).set_buttons(MessageButtons::YesNo).show()==MessageDialogResult::Yes {let _=tx.send(Command::Disable(request));}
+                            }else{message("Refresh the account list before turning an account off.").show();}
                         }
                     }
                     "blur" if !p.dismiss_on_blur() => return,
@@ -407,6 +465,7 @@ pub fn run(
                     p.update(&s);
                 }
                 if !initialized || current.observed != s.observed || current.active.len() != s.active.len()
+                    || current.pool_counts()!=s.pool_counts()
                     || current.desired != s.desired || current.codex_tokens != s.codex_tokens
                     || current.config.auto != s.config.auto || current.config.max_slots != s.config.max_slots || current.config.target != s.config.target
                     || current.codex_rpm != s.codex_rpm || current.stale != s.stale
@@ -462,7 +521,18 @@ pub fn run(
             Event::UserEvent(Update::Action(event)) => {
                 let id = event.id.0.as_str();
                 let action = match id {
+                    "quit" | "updates-apply" if updates.staged.is_some() && (id!="quit" || updates.automatic())=>{
+                        let proxy=panel_proxy.clone();let relaunch=id!="quit";
+                        stopping=tx.send(Command::StopForUpdate(Box::new(move|safe|{let _=proxy.send_event(Update::Install(safe,relaunch));}))).is_ok();
+                        if !stopping {message("Cannot verify a safe update point.").show();}
+                        return;
+                    }
                     "quit" => { *flow = ControlFlow::Exit; return; }
+                    key if key.starts_with("updates-")=>{
+                        if let Err(e)=updates.action(key,panel_proxy.clone()){message(&format!("Update settings: {e}")).show();}
+                        *flow=updates.next.map_or(ControlFlow::Wait,ControlFlow::WaitUntil);
+                        return;
+                    }
                     "status" => {
                         let strategy = match current.strategy.as_deref() {
                             Some("fill-first") => "Fill-first · extra accounts may stay idle",
@@ -545,10 +615,17 @@ pub fn run(
             _ => (),
         }
     });
+    drop(start_tx);
     let _ = stop.send(());
     worker.join().map_err(|_| "Engine exited unexpectedly")?;
     if let Some(error) = failure {
-        return Err(error.into());
+        return Err(error);
+    }
+    if smoke {
+        if !smoke_complete {
+            return Err("Smoke renderer did not confirm startup".into());
+        }
+        std::fs::write(data.join("smoke.ready"), env!("CARGO_PKG_VERSION"))?;
     }
     Ok(())
 }

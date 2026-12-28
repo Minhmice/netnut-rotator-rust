@@ -16,6 +16,7 @@ pub(crate) struct Reading {
     pub account: String,
     pub at: u64,
     pub quota: Quota,
+    pub reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -24,6 +25,11 @@ pub struct QuotaHistory {
     pub end: u64,
     pub session: Vec<Point>,
     pub weekly: Vec<Point>,
+    pub markers: Vec<(u64, String, String)>,
+    pub truncated: bool,
+    pub gaps: Vec<(u64, &'static str, String)>,
+    pub last_session: Option<(u64, f64)>,
+    pub last_weekly: Option<(u64, f64)>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -124,10 +130,11 @@ impl Journal {
         }
         let tx = self.0.transaction()?;
         {
-            let mut stmt = tx.prepare("INSERT INTO quota_history VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+            let mut stmt = tx.prepare("INSERT INTO quota_history (router,account,minute,at,session,session_reset,weekly,weekly_reset,session_reason,weekly_reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
                 ON CONFLICT(router,account,minute) DO UPDATE SET at=excluded.at,
                 session=excluded.session, session_reset=excluded.session_reset,
-                weekly=excluded.weekly, weekly_reset=excluded.weekly_reset WHERE excluded.at >= quota_history.at")?;
+                weekly=excluded.weekly, weekly_reset=excluded.weekly_reset,
+                session_reason=excluded.session_reason, weekly_reason=excluded.weekly_reason WHERE excluded.at >= quota_history.at")?;
             for sample in readings {
                 let session = match sample.quota {
                     Quota::Known {
@@ -144,7 +151,17 @@ impl Journal {
                     session.map(|w| w.percent),
                     session.and_then(|w| w.reset_at),
                     weekly.map(|w| w.percent),
-                    weekly.and_then(|w| w.reset_at)
+                    weekly.and_then(|w| w.reset_at),
+                    if session.is_none() {
+                        Some(sample.reason.unwrap_or("missing_data"))
+                    } else {
+                        None
+                    },
+                    if weekly.is_none() {
+                        Some(sample.reason.unwrap_or("missing_data"))
+                    } else {
+                        None
+                    }
                 ])?;
             }
         }
@@ -166,29 +183,244 @@ impl Journal {
         let span = u64::from(days) * DAY;
         let start = end.saturating_sub(span);
         let width = span.div_ceil(256).max(1);
-        let mut stmt = self.0.prepare("SELECT at, session, session_reset, weekly, weekly_reset FROM quota_history
+        let mut stmt = self.0.prepare("SELECT at, session, session_reset, weekly, weekly_reset, session_reason, weekly_reason FROM quota_history
             WHERE router=?1 AND account=?2 AND minute BETWEEN ?3 AND ?4 AND at BETWEEN ?5 AND ?6 ORDER BY minute")?;
         let mut rows = stmt.query(params![router, account, start / 60, end / 60, start, end])?;
         let mut session = Series::default();
         let mut weekly = Series::default();
-        while let Some(row) = rows.next()? {
-            let at: u64 = row.get(0)?;
+        let mut gaps = Vec::new();
+        let mut last_session = None;
+        let mut last_weekly = None;
+        let mut previous = [None, None];
+        for_window_rows(&mut rows, |at, s, sr, w, wr, s_reason, w_reason| {
             let bucket = (at - start) / width;
-            session.add(at, row.get(1)?, row.get(2)?, bucket);
-            weekly.add(at, row.get(3)?, row.get(4)?, bucket);
+            for (index, (value, reset, reason, window)) in
+                [(s, sr, s_reason, "session"), (w, wr, w_reason, "weekly")]
+                    .into_iter()
+                    .enumerate()
+            {
+                if let Some(percent) = value {
+                    if let Some((last_at, last_reset)) = previous[index] {
+                        if last_reset != reset {
+                            gaps.push((at, window, "reset".to_string()));
+                        } else if at.saturating_sub(last_at) > 3600 {
+                            gaps.push((at, window, "sampling_gap".to_string()));
+                        }
+                    }
+                    previous[index] = Some((at, reset));
+                    if index == 0 {
+                        last_session = Some((at, percent));
+                    } else {
+                        last_weekly = Some((at, percent));
+                    }
+                } else {
+                    gaps.push((at, window, reason.unwrap_or_else(|| "unknown".into())));
+                    previous[index] = None;
+                }
+            }
+            if gaps.len() > 1536 {
+                gaps.drain(..gaps.len() - 768);
+            }
+            session.add(at, s, sr, bucket);
+            weekly.add(at, w, wr, bucket);
+        })?;
+        if gaps.len() > 768 {
+            gaps.drain(..gaps.len() - 768);
         }
+        let mut markers = self.0.prepare("SELECT at,kind,reason FROM rotation_events WHERE router=?1 AND account=?2 AND at BETWEEN ?3 AND ?4 AND kind IN ('Activated','Retired','Enabled','Disabled') ORDER BY at DESC,id DESC LIMIT 101")?
+            .query_map(params![router,account,start,end], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?
+            .collect::<Result<Vec<_>>>()?;
+        let truncated = markers.len() > 100;
+        markers.truncate(100);
         Ok(QuotaHistory {
             start,
             end,
             session: session.finish(),
             weekly: weekly.finish(),
+            markers,
+            truncated,
+            gaps,
+            last_session,
+            last_weekly,
         })
     }
+}
+
+fn for_window_rows(
+    rows: &mut rusqlite::Rows<'_>,
+    mut visit: impl FnMut(
+        u64,
+        Option<f64>,
+        Option<i64>,
+        Option<f64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ),
+) -> Result<()> {
+    while let Some(row) = rows.next()? {
+        visit(
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_quota_history_ipc_stays_within_byte_budget() {
+        let mut journal = Journal::open(std::path::Path::new(":memory:")).unwrap();
+        let end = 1_800_000_000;
+        let mut config = journal.config().unwrap();
+        config.url = "router-a".into();
+        journal.save_config(&config).unwrap();
+        let readings: Vec<_> = (0..768)
+            .map(|i| Reading {
+                account: "a".into(),
+                at: end - (767 - i) * 60,
+                quota: Quota::Known {
+                    percent: 99.12345678901234,
+                    reset_at: Some(1_900_000_000 + i as i64),
+                    weekly: Some(QuotaWindow {
+                        percent: 88.12345678901234,
+                        reset_at: Some(1_900_000_000 + i as i64),
+                    }),
+                },
+                reason: None,
+            })
+            .collect();
+        journal.record_quotas("router-a", &readings, end).unwrap();
+        for i in 0..101 {
+            journal
+                .record_event(end - i, "Activated", Some("a"), "Weekly exhausted")
+                .unwrap();
+        }
+        let history = journal.quota_history("router-a", "a", 30, end).unwrap();
+        assert_eq!(history.session.len(), 768);
+        assert_eq!(history.weekly.len(), 768);
+        assert_eq!(history.gaps.len(), 768);
+        assert_eq!(history.markers.len(), 100);
+        assert!(history.truncated);
+        assert!(history.last_session.is_some() && history.last_weekly.is_some());
+        let json = serde_json::to_string(&history).unwrap();
+        let script = format!("receiveQuotaHistory({},{})", u32::MAX, json);
+        eprintln!("Quota IPC sends=1 bytes={}", script.len());
+        assert!(
+            script.len() <= 120_000,
+            "quota IPC {} bytes exceeds 120000",
+            script.len()
+        );
+    }
+
+    #[test]
+    fn returning_to_router_restores_only_its_history() {
+        let mut journal = Journal::open(std::path::Path::new(":memory:")).unwrap();
+        let mut config = journal.config().unwrap();
+        config.url = "router-a".into();
+        journal.save_config(&config).unwrap();
+        journal
+            .record_event(100, "Activated", Some("a"), "Manual")
+            .unwrap();
+        journal
+            .record_quotas(
+                "router-a",
+                &[Reading {
+                    account: "a".into(),
+                    at: 100,
+                    quota: Quota::Known {
+                        percent: 20.0,
+                        reset_at: None,
+                        weekly: None,
+                    },
+                    reason: None,
+                }],
+                100,
+            )
+            .unwrap();
+        config.url = "router-b".into();
+        journal.save_config(&config).unwrap();
+        let b = journal.quota_history("router-b", "a", 1, 200).unwrap();
+        assert!(b.markers.is_empty() && b.session.is_empty());
+        journal
+            .record_event(200, "Disabled", Some("a"), "Manual")
+            .unwrap();
+        config.url = "router-a".into();
+        journal.save_config(&config).unwrap();
+        let a = journal.quota_history("router-a", "a", 1, 200).unwrap();
+        assert_eq!(a.markers.len(), 1);
+        assert_eq!(a.markers[0].1, "Activated");
+        assert_eq!(a.last_session, Some((100, 20.0)));
+        assert_eq!(
+            journal
+                .quota_history("router-b", "a", 1, 200)
+                .unwrap()
+                .markers[0]
+                .1,
+            "Disabled"
+        );
+    }
+
+    #[test]
+    fn scoped_markers_and_window_reasons_are_bounded() {
+        let mut journal = Journal::open(std::path::Path::new(":memory:")).unwrap();
+        let now = 40 * DAY;
+        let mut config = journal.config().unwrap();
+        config.url = "router-a".into();
+        journal.save_config(&config).unwrap();
+        journal
+            .record_event(now - 10 * DAY, "Activated", Some("a"), "confirmed")
+            .unwrap();
+        for _ in 0..105 {
+            journal
+                .record_event(now, "Activated", Some("other"), "confirmed")
+                .unwrap();
+        }
+        journal
+            .record_quotas(
+                "router-a",
+                &[Reading {
+                    account: "a".into(),
+                    at: now,
+                    quota: Quota::Unknown,
+                    reason: Some("rate_limited"),
+                }],
+                now,
+            )
+            .unwrap();
+        let history = journal.quota_history("router-a", "a", 30, now).unwrap();
+        assert_eq!(history.markers.len(), 1);
+        assert_eq!(history.gaps.len(), 2);
+        assert!(
+            journal
+                .quota_history("router-b", "a", 30, now)
+                .unwrap()
+                .markers
+                .is_empty()
+        );
+        for n in 0..101 {
+            journal
+                .record_event(now - n, "Retired", Some("a"), "confirmed")
+                .unwrap();
+        }
+        let history = journal.quota_history("router-a", "a", 30, now).unwrap();
+        assert_eq!(history.markers.len(), 100);
+        assert!(history.truncated);
+        assert!(
+            history
+                .markers
+                .windows(2)
+                .all(|pair| pair[0].0 >= pair[1].0)
+        );
+    }
 
     #[test]
     fn quota_history_isolated_retained_and_preserves_zeros_and_gaps() {
@@ -205,6 +437,7 @@ mod tests {
             account: id.into(),
             at,
             quota,
+            reason: None,
         };
         journal
             .record_quotas("router-b", &[row("a", now - 120, quota(100.0, 1))], now)
@@ -237,6 +470,20 @@ mod tests {
             [(50.0, true), (0.0, false), (100.0, true), (90.0, true)]
         );
         assert!(history.weekly.is_empty());
+        assert_eq!(history.last_session, Some((now, 90.0)));
+        assert_eq!(history.last_weekly, None);
+        assert!(
+            history
+                .gaps
+                .iter()
+                .any(|gap| gap.1 == "session" && gap.2 == "missing_data")
+        );
+        assert!(
+            history
+                .gaps
+                .iter()
+                .any(|gap| gap.1 == "session" && gap.2 == "reset")
+        );
         assert_eq!(
             journal
                 .quota_history("router-b", "a", 1, now)

@@ -19,20 +19,8 @@ struct Stats {
     total_prompt_tokens: Value,
     total_completion_tokens: Value,
     last10_minutes: Value,
-    by_provider: Option<Providers>,
-    pending: Option<Pending>,
-}
-
-#[derive(Deserialize)]
-struct Providers {
-    #[serde(default)]
-    codex: Value,
-}
-
-#[derive(Deserialize)]
-struct Pending {
-    #[serde(default, rename = "byAccount")]
-    accounts: Value,
+    by_provider: Value,
+    pending: Value,
 }
 
 impl From<Stats> for UsageSample {
@@ -46,12 +34,10 @@ impl From<Stats> for UsageSample {
             .as_array()
             .filter(|buckets| buckets.len() == 10)
             .and_then(|buckets| buckets[8]["requests"].as_u64());
-        let pending = stats.pending.and_then(|pending| {
-            let Value::Object(accounts) = pending.accounts else {
-                return None;
-            };
+        let pending = stats.pending.get("byAccount").and_then(|accounts| {
             accounts
-                .into_iter()
+                .as_object()?
+                .iter()
                 .map(|(id, models)| {
                     if id.is_empty() {
                         return None;
@@ -60,11 +46,11 @@ impl From<Stats> for UsageSample {
                         .as_object()?
                         .values()
                         .try_fold(0_u64, |sum, count| sum.checked_add(count.as_u64()?))?;
-                    Some((id, count))
+                    Some((id.clone(), count))
                 })
                 .collect()
         });
-        let codex = stats.by_provider.as_ref().map(|p| &p.codex);
+        let codex = stats.by_provider.get("codex");
         Self {
             tokens,
             codex_tokens: codex.and_then(|p| {
